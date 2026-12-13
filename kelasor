@@ -126,9 +126,12 @@ prepare_server() {
   memory=$(awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo)
   if ((memory < 4000)) && [[ -z $(swapon --noheadings 2>/dev/null) ]] && [[ ! -e /swapfile ]]; then
     say "Adding 2 GB of swap (memory is ${memory} MB)"
-    { fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none; } &&
-      chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile &&
-      echo '/swapfile none swap sw 0 0' >>/etc/fstab || warn "Swap could not be added."
+    if { fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none; } &&
+      chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile; then
+      echo '/swapfile none swap sw 0 0' >>/etc/fstab
+    else
+      warn "Swap could not be added."
+    fi
   fi
   if [[ -d /etc/systemd/journald.conf.d || -d /etc/systemd ]]; then
     mkdir -p /etc/systemd/journald.conf.d
@@ -236,7 +239,8 @@ use_deploy() {
 }
 
 notes_between() {
-  local from=$1 to=$2 file=$DIR/releases/$2/CHANGELOG.md
+  local from=$1 to=$2
+  local file=$DIR/releases/$to/CHANGELOG.md
   [[ -f $file ]] || return 0
   # Sections "## 1.2.0", newest first: those after the running version.
   awk -v from="$from" '/^## /{ v=$2; show=(v!=from) ; if (v==from) exit } show' "$file"
@@ -749,9 +753,9 @@ CRON
 
 # Prints what is wrong, one line each; texts it to the system admin (in Persian) with --notify.
 cmd_check() {
-  local notify="" quiet="" arg
+  local notify="" is_quiet="" arg
   for arg in "$@"; do
-    case $arg in --quiet) quiet=1 notify=1 ;; --notify) notify=1 ;; esac
+    case $arg in --quiet) is_quiet=1 notify=1 ;; --notify) notify=1 ;; esac
   done
   need_root
   need_installed
@@ -797,11 +801,11 @@ cmd_check() {
   newest=$(newest_version)
   if [[ -n $newest && $newest != "$(saved VERSION)" ]]; then
     printf '{"version":"%s","checkedAt":"%s"}\n' "$newest" "$(date -u +%FT%TZ)" >"$DIR/state/latest.json"
-    [[ -n $quiet ]] || echo "Version $newest is ready: kelasor update"
+    [[ -n $is_quiet ]] || echo "Version $newest is ready: kelasor update"
   fi
 
   if ((${#found[@]} == 0)); then
-    [[ -n $quiet ]] || ok "Everything looks fine."
+    [[ -n $is_quiet ]] || ok "Everything looks fine."
     return 0
   fi
   local line
@@ -934,6 +938,8 @@ ENV
   live_compose pull "${quiet[@]}" || live_compose pull "${quiet[@]}" || fail "The images could not be downloaded from $mirror. Give another registry with --mirror."
   live_compose up -d --remove-orphans --quiet-pull
   if [[ $beside == 1 ]]; then
+    # {$TLS} is for Caddy, which reads it from its own environment.
+    # shellcheck disable=SC2016
     printf '%s {\n\t{$TLS}\n\treverse_proxy livekit:7880\n}\n' "$domain" >"$DIR/sites/live.caddy"
     compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 || compose up -d --force-recreate caddy
   else
