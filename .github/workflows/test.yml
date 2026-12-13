@@ -1,11 +1,21 @@
-# Installs on a real machine, the way the README says.
+# Checks the scripts and sets up a live server on real machines, the way the README says. The platform itself needs
+# the private images, so it is tried on a server of ours before a release.
 name: test
 on:
   push:
   pull_request:
 
 jobs:
-  install:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: shellcheck kelasor get.sh
+      - name: help and version answer without root
+        run: ./kelasor help >/dev/null && ./kelasor version
+
+  liveserver:
+    needs: lint
     strategy:
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04]
@@ -15,14 +25,20 @@ jobs:
         shell: bash # stops at a failure inside a pipe too
     steps:
       - uses: actions/checkout@v5
-      - run: shellcheck install.sh
-      - name: Install
+      - name: get.sh puts kelasor in place (from this commit) and runs it
         run: |
           echo "203.0.113.9 live.example.test" | sudo tee -a /etc/hosts
-          sudo LIVE_SERVER_TLS=internal bash -s -- --domain live.example.test --api https://api.example.test --ip 203.0.113.9 < install.sh | grep -v '^LIVE1'
+          sed "s|^SOURCE=.*|SOURCE=file://$PWD/kelasor|" get.sh > /tmp/get.sh
+          sudo LIVE_SERVER_TLS=internal bash /tmp/get.sh liveserver install --domain live.example.test \
+            --platform https://example.test --ip 203.0.113.9 --mirror docker.io | grep -v '^LIVE1'
       - name: A second run keeps the code
         run: |
-          before=$(sudo live-server code | sha256sum)
-          sudo LIVE_SERVER_TLS=internal bash -s < install.sh | grep -v '^LIVE1'
-          [[ $before == "$(sudo live-server code | sha256sum)" ]]
-      - run: sudo live-server status
+          before=$(sudo kelasor liveserver code | sha256sum)
+          sudo LIVE_SERVER_TLS=internal kelasor liveserver install | grep -v '^LIVE1'
+          [[ $before == "$(sudo kelasor liveserver code | sha256sum)" ]]
+      - run: sudo kelasor liveserver status
+      - name: The code says what the panel needs
+        run: |
+          code=$(sudo kelasor liveserver code)
+          body=${code#LIVE1.}; body=$(printf '%s' "$body" | tr -- '-_' '+/'); body+=$(printf '%*s' $(((4 - ${#body} % 4) % 4)) '' | tr ' ' '=')
+          printf '%s' "$body" | base64 -d | grep -q '"url":"wss://live.example.test"'

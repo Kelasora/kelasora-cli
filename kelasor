@@ -1,0 +1,1167 @@
+#!/usr/bin/env bash
+# kelasor: installs and looks after the platform and its live servers, on the server they run on.
+#
+#   curl -fsSL https://raw.githubusercontent.com/Kelasora/kelasor/main/get.sh | sudo bash
+#   sudo kelasor install
+#
+# The platform comes as two private images (the API and worker, and the site and panel) of one version. The files
+# that run them (compose.yaml, Caddyfile, maintenance page) come out of the API image of that same version, so an
+# update brings the ones that fit it. Everything this command was told is in /opt/platform/.env.
+set -euo pipefail
+
+KELASOR_VERSION=1.0.0
+SOURCE=https://raw.githubusercontent.com/Kelasora/kelasor/main
+COMMAND=/usr/local/bin/kelasor
+
+DIR=/opt/platform
+LIVE_DIR=/opt/live-server
+REGISTRY_DEFAULT=ghcr.io/kelasora
+MIRROR_DEFAULT=ghcr.io/kelasora/mirror
+# Taken by the platform itself: the panel cannot live there.
+RESERVED_PATHS=" api s _next brand-icon "
+NEEDED_GB=15
+
+LIVEKIT_IMAGE="livekit/livekit-server:v1.13.11"
+EGRESS_IMAGE="livekit/egress:v1.14.1"
+REDIS_IMAGE="library/redis:7-alpine"
+CADDY_IMAGE="library/caddy:2.11.9-alpine"
+PLATFORM_NETWORK=platform_default
+
+# ── Saying things ────────────────────────────────────────────────────────
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+ok() { printf '\033[1;32m✓\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33mWarning:\033[0m %s\n' "$*" >&2; }
+fail() { printf '\033[1;31mError:\033[0m %s\n' "$*" >&2; exit 1; }
+
+# Questions go to the terminal: the command may itself have come in through a pipe.
+has_tty() { { : </dev/tty; } 2>/dev/null; }
+ask() {
+  local answer=""
+  has_tty || fail "$2 is missing. See: kelasor help"
+  read -r -p "$1: " answer </dev/tty
+  printf '%s' "$answer"
+}
+ask_secret() {
+  local answer=""
+  has_tty || fail "$2 is missing. See: kelasor help"
+  read -r -s -p "$1: " answer </dev/tty
+  echo >/dev/tty
+  printf '%s' "$answer"
+}
+# Goes on only after the exact word; --yes answers it for scripts.
+confirm() {
+  [[ -z ${YES:-} ]] || return 0
+  local answer
+  answer=$(ask "${1:+$1 }Type \"$2\" to go on" "confirmation")
+  [[ $answer == "$2" ]] || fail "Stopped; nothing was changed."
+}
+
+# ── Settings ─────────────────────────────────────────────────────────────
+
+# A value of .env in a folder; empty when there is none.
+saved_in() { [[ ! -f $1/.env ]] || sed -n "s/^$2=//p" "$1/.env" | tail -n 1 | sed 's/^"\(.*\)"$/\1/'; }
+saved() { saved_in "$DIR" "$1"; }
+
+# Writes one value into the platform's .env, in place.
+keep() {
+  local name=$1 value=$2 file=$DIR/.env
+  touch "$file" && chmod 600 "$file"
+  if grep -q "^$name=" "$file"; then
+    local rest
+    rest=$(grep -v "^$name=" "$file")
+    printf '%s\n%s=%s\n' "$rest" "$name" "$value" | sed '/^$/d' >"$file"
+  else
+    printf '%s=%s\n' "$name" "$value" >>"$file"
+  fi
+}
+
+is_installed() { [[ -f $DIR/.env && -f $DIR/compose.yaml ]]; }
+need_installed() { is_installed || fail "The platform is not installed here. Run: sudo kelasor install"; }
+need_root() { [[ $EUID == 0 ]] || fail "Run it as root (with sudo)."; }
+
+compose() { docker compose --project-directory "$DIR" -f "$DIR/compose.yaml" --env-file "$DIR/.env" "$@"; }
+
+# A command of the platform in a container of its own (the API may be stopped or have several copies).
+in_api() { compose run --rm --no-deps -T api node "$@"; }
+
+image_of() { printf '%s/platform-%s:%s' "$(saved REGISTRY)" "$1" "$2"; }
+
+random_hex() { od -An -v -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
+
+# ── The server ───────────────────────────────────────────────────────────
+
+check_machine() {
+  [[ $(uname -s) == Linux ]] || fail "This runs on a Linux server."
+  need_root
+  [[ $(uname -m) == x86_64 || $(uname -m) == aarch64 ]] || fail "Only x86_64 and arm64 servers are supported."
+}
+
+check_disk() {
+  local free
+  free=$(df -BG --output=avail /var/lib | tail -n 1 | tr -dc 0-9)
+  ((free >= $1)) || fail "Only $free GB of disk is free; $1 GB is needed."
+}
+
+install_docker() {
+  if ! docker compose version >/dev/null 2>&1; then
+    command -v apt-get >/dev/null || fail "Install Docker with its compose plugin first, then run this again."
+    say "Installing Docker"
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq ca-certificates curl >/dev/null
+    # The server's own package mirror comes first: Docker's site does not answer everywhere.
+    apt-get install -y -qq docker.io docker-compose-v2 >/dev/null 2>&1 ||
+      curl -fsSL https://get.docker.com | sh >/dev/null ||
+      fail "Docker could not be installed. Install it with its compose plugin, then run this again."
+  fi
+  systemctl enable --now docker >/dev/null 2>&1 || true
+  docker info >/dev/null 2>&1 || fail "Docker is installed but not running (systemctl status docker)."
+}
+
+# What a server for the platform needs around it: the time, some swap, limited logs, open ports.
+prepare_server() {
+  timedatectl set-ntp true >/dev/null 2>&1 || true
+  local memory
+  memory=$(awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo)
+  if ((memory < 4000)) && [[ -z $(swapon --noheadings 2>/dev/null) ]] && [[ ! -e /swapfile ]]; then
+    say "Adding 2 GB of swap (memory is ${memory} MB)"
+    { fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none; } &&
+      chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile &&
+      echo '/swapfile none swap sw 0 0' >>/etc/fstab || warn "Swap could not be added."
+  fi
+  if [[ -d /etc/systemd/journald.conf.d || -d /etc/systemd ]]; then
+    mkdir -p /etc/systemd/journald.conf.d
+    printf '[Journal]\nSystemMaxUse=500M\n' >/etc/systemd/journald.conf.d/90-platform.conf
+    systemctl restart systemd-journald >/dev/null 2>&1 || true
+  fi
+  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+    ufw allow 80/tcp >/dev/null && ufw allow 443/tcp >/dev/null && ufw allow 443/udp >/dev/null
+  fi
+}
+
+is_taken() { [[ -n $(ss -H -ln"$1" "sport = :$2" 2>/dev/null) ]]; }
+is_private() { [[ $1 =~ ^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]]; }
+
+# The public IPv4 of this server, into PUBLIC_IP.
+find_ip() {
+  [[ -n ${PUBLIC_IP:-} ]] || PUBLIC_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' || true)
+  if [[ -z $PUBLIC_IP ]] || is_private "$PUBLIC_IP"; then
+    local site
+    for site in https://api.ipify.org https://ifconfig.me/ip https://checkip.amazonaws.com; do
+      PUBLIC_IP=$(curl -4fsS --max-time 6 "$site" 2>/dev/null | tr -d '[:space:]') || true
+      [[ ! $PUBLIC_IP =~ ^[0-9.]+$ ]] || break
+    done
+  fi
+  [[ $PUBLIC_IP =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || fail "The public IP of this server was not found. Give it with --ip."
+}
+
+check_dns() {
+  [[ -z ${SKIP_DNS:-} ]] || return 0
+  local found
+  found=$(getent ahostsv4 "$1" 2>/dev/null | awk '{ print $1 }' | sort -u | xargs || true)
+  [[ " $found " != *" $PUBLIC_IP "* ]] || return 0
+  fail "$1 points to ${found:-nothing}, not to this server ($PUBLIC_IP). Add an A record for it and run this again in a few minutes. (--skip-dns-check goes on anyway, e.g. behind a CDN.)"
+}
+
+clean_domain() {
+  local d=${1#*://}
+  d=${d%%/*}
+  d=${d,,}
+  [[ $d =~ ^([a-z0-9-]+\.)+[a-z][a-z0-9-]*$ ]] || fail "\"$1\" is not a domain name. A certificate needs a domain, not an IP address."
+  printf '%s' "$d"
+}
+
+clean_panel_path() {
+  local p=${1#/}
+  p=${p,,}
+  p=${p%/}
+  [[ $p =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || fail "The panel's path is lowercase letters, digits and -, e.g. panel or admin."
+  [[ $RESERVED_PATHS != *" $p "* ]] || fail "\"$p\" is taken by the platform itself; choose another path."
+  printf '%s' "$p"
+}
+
+# ── The registry ─────────────────────────────────────────────────────────
+
+# The key we give with the license: "user:token", read-only on the images.
+registry_login() {
+  local key=$1 host=${2%%/*}
+  [[ $key == *:* ]] || fail "The download key looks like name:key."
+  printf '%s' "${key#*:}" | docker login "$host" -u "${key%%:*}" --password-stdin >/dev/null 2>&1 ||
+    fail "$host did not take the download key. Check it, or ask for a new one."
+  umask 077
+  printf '%s\n' "$key" >"$DIR/.registry"
+  umask 022
+}
+
+# The versions on the registry, oldest first ("1.0.0" …). Empty when they cannot be read.
+remote_versions() {
+  local key registry repo host token
+  key=$(cat "$DIR/.registry" 2>/dev/null || true)
+  registry=$(saved REGISTRY)
+  registry=${registry:-$REGISTRY_DEFAULT}
+  host=${registry%%/*}
+  repo=${registry#*/}/platform-api
+  [[ $host == ghcr.io && -n $key ]] || return 0
+  token=$(curl -fsS --max-time 15 -u "$key" "https://ghcr.io/token?scope=repository:$repo:pull" 2>/dev/null | sed -n 's/.*"token":"\([^"]*\)".*/\1/p') || return 0
+  [[ -n $token ]] || return 0
+  curl -fsS --max-time 15 -H "Authorization: Bearer $token" "https://ghcr.io/v2/$repo/tags/list?n=1000" 2>/dev/null |
+    grep -o '"[0-9][0-9.]*"' | tr -d '"' | sort -V || true
+}
+
+newest_version() { remote_versions | tail -n 1; }
+
+pull_version() {
+  local v=$1 quiet=()
+  [[ -t 2 ]] || quiet=(--quiet)
+  say "Downloading version $v"
+  docker pull "${quiet[@]}" "$(image_of api "$v")" >/dev/null || docker pull "${quiet[@]}" "$(image_of api "$v")" >/dev/null ||
+    fail "Version $v could not be downloaded from $(saved REGISTRY). Check the download key (kelasor doctor)."
+  docker pull "${quiet[@]}" "$(image_of panel "$v")" >/dev/null || fail "The panel of version $v could not be downloaded."
+}
+
+# The files that run a version, out of its own image, into a folder.
+unpack_deploy() {
+  local v=$1 into=$2
+  mkdir -p "$into"
+  docker run --rm --entrypoint tar "$(image_of api "$v")" -C /app/deploy -c . | tar -x -C "$into"
+}
+
+# Puts the files of a version in place; those of the one before stay in releases/ for a rollback.
+use_deploy() {
+  local v=$1
+  mkdir -p "$DIR/releases/$v" "$DIR/state" "$DIR/sites" "$DIR/certs"
+  [[ -f $DIR/releases/$v/compose.yaml ]] || unpack_deploy "$v" "$DIR/releases/$v"
+  cp "$DIR/releases/$v/compose.yaml" "$DIR/releases/$v/Caddyfile" "$DIR/releases/$v/maintenance.html" "$DIR/"
+}
+
+notes_between() {
+  local from=$1 to=$2 file=$DIR/releases/$2/CHANGELOG.md
+  [[ -f $file ]] || return 0
+  # Sections "## 1.2.0", newest first: those after the running version.
+  awk -v from="$from" '/^## /{ v=$2; show=(v!=from) ; if (v==from) exit } show' "$file"
+}
+
+# ── Running ──────────────────────────────────────────────────────────────
+
+maintenance_on() { mkdir -p "$DIR/state" && touch "$DIR/state/maintenance"; }
+maintenance_off() { rm -f "$DIR/state/maintenance"; }
+
+# The API answers, on the version wanted.
+healthy() {
+  local v=$1 i answer
+  for ((i = 0; i < 90; i++)); do
+    answer=$(compose exec -T api wget -qO- http://127.0.0.1:4000/api/health 2>/dev/null || true)
+    if [[ $answer == *"\"version\":\"$v\""* ]] && compose exec -T panel wget -qO /dev/null http://127.0.0.1:3010/ 2>/dev/null; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+start_version() {
+  local v=$1
+  keep VERSION "$v"
+  use_deploy "$v"
+  in_api dist/cli/migrate.js
+  compose up -d --remove-orphans --quiet-pull
+}
+
+record() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$DIR/state/history"; }
+
+# ── Recovery code ────────────────────────────────────────────────────────
+
+# Everything that rebuilds this platform on another server, with its backups: the secrets that seal the database
+# and, once the installer in the panel is done, the backup bucket.
+recovery_code() {
+  local place="null"
+  place=$(in_api dist/cli/server.js backup-place 2>/dev/null) || place="null"
+  [[ $place == "{"* ]] || place="null"
+  printf '{"domain":"%s","panelPath":"%s","authSecret":"%s","jwtKey":"%s","backup":%s}' \
+    "$(saved DOMAIN)" "$(saved PANEL_PATH)" "$(saved AUTH_SECRET)" "$(saved AUTH_JWT_PRIVATE_KEY)" "$place" |
+    gzip -9 | base64 -w0 | tr '+/' '-_' | tr -d '=' | sed 's/^/KELASOR1./'
+}
+
+read_recovery_code() {
+  local code=${1#KELASOR1.} pad
+  [[ $1 == KELASOR1.* ]] || fail "A recovery code starts with KELASOR1."
+  code=$(printf '%s' "$code" | tr -d '[:space:]' | tr -- '-_' '+/')
+  pad=$(((4 - ${#code} % 4) % 4))
+  code+=$(printf '%*s' "$pad" '' | tr ' ' '=')
+  printf '%s' "$code" | base64 -d 2>/dev/null | gunzip 2>/dev/null || fail "This recovery code is broken; copy it again, whole."
+}
+
+recovery_code_has_place() { [[ $(read_recovery_code "$1") == *'"backup":{'* ]] && echo 1 || echo 0; }
+
+json_field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" <<<"$2"; }
+
+show_recovery_code() {
+  local code
+  HAS_BACKUP_PLACE=""
+  code=$(recovery_code)
+  [[ $(recovery_code_has_place "$code") == 1 ]] && HAS_BACKUP_PLACE=1
+  echo
+  echo "Recovery code: keep it OUTSIDE this server (a password manager, a printed sheet in a safe)."
+  echo "With it and the backup bucket, 'kelasor install --restore' rebuilds everything on a new server."
+  echo "It holds the keys of the system: whoever has it can read the backups."
+  echo
+  echo "$code"
+  echo
+  if [[ -z $HAS_BACKUP_PLACE ]]; then
+    echo "The backup bucket is not set up yet. After the installer in the panel, run 'sudo kelasor recovery-code' again for the whole code."
+  fi
+}
+
+# ── install ──────────────────────────────────────────────────────────────
+
+install_usage() {
+  cat <<TEXT
+kelasor install [options]
+  --domain NAME        the one address of the platform, e.g. dana.ir (its DNS must point here)
+  --panel-path PATH    where the panel opens (default: panel → https://DOMAIN/panel)
+  --key NAME:KEY       the download key that came with the license
+  --version V          a version other than the newest
+  --database URL       a database of your own (postgres://…); by default one runs on this server
+  --tls MODE           auto (Let's Encrypt, default) | internal (a test server) | own (fullchain.pem and privkey.pem in /opt/platform/certs)
+  --restore            a new server from the recovery code and the backup bucket
+  --skip-dns-check     go on although the domain does not point here (behind a CDN)
+  --ip ADDRESS         public IPv4 of this server (default: found by itself)
+  --yes                ask nothing that has an answer already
+TEXT
+}
+
+cmd_install() {
+  local domain="" panel_path="" key="" version="" database="" tls_mode="" restore="" code=""
+  while (($#)); do
+    case $1 in
+      --domain) domain=${2:?}; shift 2 ;;
+      --panel-path) panel_path=${2:?}; shift 2 ;;
+      --key) key=${2:?}; shift 2 ;;
+      --version) version=${2#v}; shift 2 ;;
+      --database) database=${2:?}; shift 2 ;;
+      --tls) tls_mode=${2:?}; shift 2 ;;
+      --ip) PUBLIC_IP=${2:?}; shift 2 ;;
+      --restore) restore=1; shift ;;
+      --skip-dns-check) SKIP_DNS=1; shift ;;
+      --yes) YES=1; shift ;;
+      -h | --help) install_usage; return ;;
+      *) install_usage >&2; fail "Unknown option: $1" ;;
+    esac
+  done
+  check_machine
+  ! is_installed || fail "The platform is already installed here (kelasor status). To start over: kelasor uninstall."
+
+  local recovered=""
+  if [[ -n $restore ]]; then
+    code=$(ask "Recovery code (KELASOR1.…)" "--restore needs the recovery code")
+    recovered=$(read_recovery_code "$code")
+    domain=${domain:-$(json_field domain "$recovered")}
+    panel_path=${panel_path:-$(json_field panelPath "$recovered")}
+  fi
+
+  [[ -n $domain ]] || domain=$(ask "The address of the platform (e.g. dana.ir)" --domain)
+  domain=$(clean_domain "$domain")
+  panel_path=$(clean_panel_path "${panel_path:-panel}")
+  [[ -n $key ]] || key=$(ask_secret "Download key (name:key, from the license)" --key)
+  tls_mode=${tls_mode:-auto}
+  [[ $tls_mode =~ ^(auto|internal|own)$ ]] || fail "--tls is auto, internal or own."
+
+  check_disk "$NEEDED_GB"
+  find_ip
+  check_dns "$domain"
+  if is_taken t 80 || is_taken t 443; then
+    [[ -f $LIVE_DIR/.env && $(saved_in "$LIVE_DIR" IS_BESIDE) == 0 ]] ||
+      fail "Another web server already uses port 80 or 443 here. The platform needs them."
+  fi
+  install_docker
+  prepare_server
+
+  umask 077
+  mkdir -p "$DIR"
+  : >"$DIR/.env"
+  umask 022
+  keep REGISTRY "$REGISTRY_DEFAULT"
+  keep MIRROR "$MIRROR_DEFAULT"
+  registry_login "$key" "$REGISTRY_DEFAULT"
+  if [[ -z $version ]]; then
+    version=$(newest_version)
+    [[ -n $version ]] || fail "No version was found on the registry. Check the download key."
+  fi
+
+  local secret jwt
+  if [[ -n $recovered ]]; then
+    secret=$(json_field authSecret "$recovered")
+    jwt=$(json_field jwtKey "$recovered")
+  else
+    secret=$(random_hex 32)
+    jwt=$(openssl ecparam -name prime256v1 -genkey -noout 2>/dev/null | openssl pkcs8 -topk8 -nocrypt | awk '{ printf "%s\\n", $0 }')
+  fi
+  [[ ${#secret} -ge 32 && -n $jwt ]] || fail "The secrets could not be made (openssl)."
+  keep DOMAIN "$domain"
+  keep PANEL_PATH "$panel_path"
+  keep AUTH_SECRET "$secret"
+  keep AUTH_JWT_PRIVATE_KEY "\"$jwt\""
+  case $tls_mode in
+    internal) keep TLS "tls internal" ;;
+    own) keep TLS "tls /certs/fullchain.pem /certs/privkey.pem" ;;
+    *) keep TLS "" ;;
+  esac
+  if [[ -n $database ]]; then
+    keep DATABASE_URL "$database"
+  else
+    local password
+    password=$(random_hex 24)
+    keep COMPOSE_PROFILES local-db
+    keep POSTGRES_PASSWORD "$password"
+    keep DATABASE_URL "postgres://platform:$password@postgres:5432/platform"
+  fi
+
+  pull_version "$version"
+  use_deploy "$version"
+  keep VERSION "$version"
+  [[ $tls_mode != own || -f $DIR/certs/fullchain.pem ]] || fail "Put fullchain.pem and privkey.pem into $DIR/certs, then run: sudo kelasor restart"
+
+  say "Starting the database"
+  local first=(redis)
+  [[ -n $database ]] || first+=(postgres)
+  compose up -d --wait --quiet-pull "${first[@]}"
+  if [[ -n $recovered ]]; then
+    local place
+    place=$(sed -n 's/.*"backup":\({.*}\)}$/\1/p' <<<"$recovered")
+    [[ -n $place ]] || fail "This recovery code was made before the backup bucket was set up, so it does not say where the backups are."
+    say "Bringing back the newest backup"
+    printf '%s' "$place" | in_api dist/cli/server.js restore-latest || fail "The backup could not be restored."
+  fi
+  in_api dist/cli/migrate.js
+  # A live server alone on this machine had ports 80 and 443; from now on the platform's Caddy serves it.
+  [[ ! -f $LIVE_DIR/.env ]] || live_compose rm -sf caddy >/dev/null 2>&1 || true
+  say "Starting the platform"
+  compose up -d --remove-orphans --quiet-pull
+  healthy "$version" || { compose logs --tail 30 >&2; fail "The platform did not start. See: kelasor logs"; }
+  record "install $version"
+  install_cli_timer
+  [[ ! -f $LIVE_DIR/.env ]] || liveserver_install --again
+
+  local url="https://$domain/$panel_path"
+  ok "Version $version runs at https://$domain"
+  if [[ -z $recovered ]]; then
+    show_recovery_code
+    if [[ -z ${YES:-} ]]; then
+      local stored=""
+      while [[ $stored != stored ]]; do stored=$(ask 'Type "stored" once the code is kept outside this server' "confirmation"); done
+    fi
+    echo
+    echo "Now open $url : the installer asks for the license, the first admin, the SMS service and the buckets."
+  else
+    echo "Everything is back at $url"
+  fi
+}
+
+# ── update, versions, rollback ───────────────────────────────────────────
+
+cmd_versions() {
+  need_installed
+  local current previous v
+  current=$(saved VERSION) previous=$(saved PREVIOUS_VERSION)
+  while read -r v; do
+    [[ -n $v ]] || continue
+    if [[ $v == "$current" ]]; then echo "$v   ← running"
+    elif [[ $v == "$previous" ]]; then echo "$v   ← before the last update"
+    else echo "$v"; fi
+  done < <(remote_versions)
+}
+
+cmd_update() {
+  local target="" backup=""
+  while (($#)); do
+    case $1 in
+      --yes) YES=1; shift ;;
+      --version) target=${2#v}; shift 2 ;;
+      *) target=${1#v}; shift ;;
+    esac
+  done
+  need_root
+  need_installed
+  local current
+  current=$(saved VERSION)
+  [[ -n $target ]] || target=$(newest_version)
+  [[ -n $target ]] || fail "The versions on the registry could not be read (kelasor doctor)."
+  if [[ $target == "$current" ]]; then ok "Version $current is the newest."; return; fi
+  [[ $(printf '%s\n%s\n' "$current" "$target" | sort -V | tail -n 1) == "$target" ]] ||
+    fail "$target is older than $current. To go back, use: kelasor rollback $target"
+
+  pull_version "$target"
+  unpack_deploy "$target" "$DIR/releases/$target"
+  echo
+  echo "From $current to $target:"
+  notes_between "$current" "$target"
+  echo
+  confirm "The platform is away for a few minutes." "update"
+
+  say "Backing up first"
+  if backup=$(in_api dist/cli/server.js backup 2>/dev/null); then ok "Backup: $backup"
+  else warn "No backup was taken (the backup bucket is not set up yet)."; fi
+
+  maintenance_on
+  keep PREVIOUS_VERSION "$current"
+  keep LAST_BACKUP "$backup"
+  if start_version "$target" && healthy "$target"; then
+    maintenance_off
+    record "update $current $target $backup"
+    ok "Version $target is running."
+    rm -f "$DIR/state/latest.json"
+    return
+  fi
+
+  warn "Version $target did not start; going back to $current."
+  compose logs --tail 30 >&2 || true
+  keep VERSION "$current"
+  use_deploy "$current"
+  compose up -d --remove-orphans
+  if healthy "$current"; then
+    maintenance_off
+    record "failed-update $current $target $backup"
+    fail "The update did not work; version $current runs again, with all its data. Send 'kelasor logs' to support."
+  fi
+  fail "Neither version starts. Keep the platform as it is and call support (backup before the update: ${backup:-none})."
+}
+
+cmd_rollback() {
+  local target="" with_backup=""
+  while (($#)); do
+    case $1 in
+      --yes) YES=1; shift ;;
+      --restore-backup) with_backup=1; shift ;;
+      *) target=${1#v}; shift ;;
+    esac
+  done
+  need_root
+  need_installed
+  local current
+  current=$(saved VERSION)
+  target=${target:-$(saved PREVIOUS_VERSION)}
+  [[ -n $target ]] || fail "There is no version before this one. Name one: kelasor versions"
+  [[ $target != "$current" ]] || fail "Version $target is already running."
+
+  echo "Going back from $current to $target."
+  echo "Each version keeps the one before it working on its tables, so nothing is lost."
+  if [[ -n $with_backup ]]; then
+    local backup
+    backup=$(saved LAST_BACKUP)
+    [[ -n $backup ]] || fail "No backup was taken before the last update."
+    warn "--restore-backup puts the database back as it was before the last update ($backup)."
+    warn "Everything done since then (sign-ins, grades, payments, messages) is LOST."
+    confirm "This cannot be undone." "$(saved DOMAIN)"
+  else
+    confirm "" "rollback"
+  fi
+
+  pull_version "$target"
+  maintenance_on
+  if [[ -n $with_backup ]]; then
+    compose stop api worker
+    in_api dist/cli/server.js restore "$(saved LAST_BACKUP)" || { compose up -d; maintenance_off; fail "The backup could not be restored; nothing was changed."; }
+  fi
+  keep VERSION "$target"
+  keep PREVIOUS_VERSION "$current"
+  use_deploy "$target"
+  compose up -d --remove-orphans --quiet-pull
+  healthy "$target" || fail "Version $target does not start. Go forward again with: kelasor update $current"
+  maintenance_off
+  record "rollback $current $target${with_backup:+ with-backup}"
+  ok "Version $target is running."
+}
+
+# ── Looking after it ─────────────────────────────────────────────────────
+
+cmd_status() {
+  need_root
+  need_installed
+  echo "Platform $(saved VERSION) at https://$(saved DOMAIN) (panel: /$(saved PANEL_PATH))"
+  compose ps --format 'table {{.Service}}\t{{.State}}\t{{.Status}}'
+  if [[ -f $LIVE_DIR/.env ]]; then
+    echo
+    echo "Live server at $(saved_in "$LIVE_DIR" DOMAIN)"
+  fi
+}
+
+cmd_logs() { need_root; need_installed; compose logs --tail 200 -f "$@"; }
+
+cmd_restart() {
+  need_root
+  need_installed
+  compose up -d --force-recreate "$@"
+}
+
+cmd_scale() {
+  need_root
+  need_installed
+  (($#)) || fail "Usage: kelasor scale api=3 worker=2 panel=1"
+  local pair name count
+  for pair in "$@"; do
+    name=${pair%%=*} count=${pair#*=}
+    [[ $name =~ ^(api|worker|panel)$ && $count =~ ^[1-9][0-9]?$ ]] || fail "\"$pair\": use api, worker or panel with a number from 1."
+    keep "${name^^}_REPLICAS" "$count"
+  done
+  compose up -d --remove-orphans
+  ok "Running: api $(saved API_REPLICAS), worker $(saved WORKER_REPLICAS), panel $(saved PANEL_REPLICAS)"
+}
+
+cmd_backup() {
+  need_root
+  need_installed
+  local key
+  key=$(in_api dist/cli/server.js backup) || fail "No backup was taken."
+  ok "Backup: $key"
+}
+
+cmd_restore() {
+  need_root
+  need_installed
+  local key=${1:-}
+  if [[ -z $key ]]; then
+    echo "Backups (newest first):"
+    in_api dist/cli/server.js backups | awk -F'\t' '{ printf "  %s   %s   %.1f MB\n", $1, $2, $3 / 1048576 }'
+    echo
+    echo "To restore one: sudo kelasor restore <name>"
+    return
+  fi
+  warn "The database goes back to $key. Everything after it is LOST."
+  confirm "This cannot be undone." "$(saved DOMAIN)"
+  maintenance_on
+  compose stop api worker
+  if ! in_api dist/cli/server.js restore "$key"; then
+    compose up -d
+    maintenance_off
+    fail "The backup could not be restored; nothing was changed."
+  fi
+  in_api dist/cli/migrate.js
+  compose up -d
+  healthy "$(saved VERSION)" || warn "The platform is slow to answer; see: kelasor status"
+  maintenance_off
+  record "restore $key"
+  ok "Restored $key"
+}
+
+cmd_admin() {
+  need_root
+  need_installed
+  [[ $# == 2 ]] || fail 'Usage: kelasor admin 09121234567 "full name"'
+  in_api dist/cli/grantAdmin.js "$1" "$2"
+}
+
+cmd_sms() {
+  need_root
+  need_installed
+  [[ ! -t 0 ]] || fail 'Usage: kelasor sms < sms.json   ({"provider":"kavenegar","apiKey":"…","template":"…"})'
+  in_api dist/cli/setSms.js
+}
+
+cmd_config() {
+  need_root
+  need_installed
+  case ${1:-show} in
+    show)
+      echo "domain       $(saved DOMAIN)"
+      echo "panel-path   $(saved PANEL_PATH)"
+      echo "tls          $(saved TLS | sed 's/^$/auto (Let'"'"'s Encrypt)/')"
+      echo "version      $(saved VERSION)"
+      echo "processes    api $(saved API_REPLICAS) worker $(saved WORKER_REPLICAS) panel $(saved PANEL_REPLICAS)"
+      ;;
+    domain)
+      local domain
+      domain=$(clean_domain "${2:?Usage: kelasor config domain NEW}")
+      find_ip
+      check_dns "$domain"
+      keep DOMAIN "$domain"
+      compose up -d
+      ok "The platform answers at https://$domain (the certificate comes within a minute)."
+      warn "Printed QR codes and sent links keep the old address: keep its DNS pointing here for a while."
+      ;;
+    panel-path)
+      local path
+      path=$(clean_panel_path "${2:?Usage: kelasor config panel-path NEW}")
+      keep PANEL_PATH "$path"
+      compose up -d
+      ok "The panel opens at https://$(saved DOMAIN)/$path; forms and certificate links (/s/…) stay as they were."
+      ;;
+    tls)
+      case ${2:-} in
+        auto) keep TLS "" ;;
+        internal) keep TLS "tls internal" ;;
+        own) [[ -f $DIR/certs/fullchain.pem ]] || fail "Put fullchain.pem and privkey.pem into $DIR/certs first."; keep TLS "tls /certs/fullchain.pem /certs/privkey.pem" ;;
+        *) fail "Usage: kelasor config tls auto|internal|own" ;;
+      esac
+      compose up -d --force-recreate caddy
+      ;;
+    *) fail "Usage: kelasor config [show | domain NEW | panel-path NEW | tls auto|internal|own]" ;;
+  esac
+}
+
+cmd_recovery_code() { need_root; need_installed; show_recovery_code; }
+
+cmd_uninstall() {
+  need_root
+  is_installed || fail "The platform is not installed here."
+  if [[ ${1:-} == --purge ]]; then
+    warn "--purge deletes the database on this server and everything this command kept. Files in the buckets stay."
+    confirm "This cannot be undone." "$(saved DOMAIN)"
+    compose down --volumes --remove-orphans
+    rm -rf "$DIR" /etc/cron.d/kelasor
+    ok "The platform and its data are gone from this server."
+  else
+    confirm "The platform stops; its database and settings stay on this server." "uninstall"
+    compose down --remove-orphans
+    rm -f /etc/cron.d/kelasor
+    ok "Stopped. 'kelasor update' or 'kelasor restart' starts it again; 'kelasor uninstall --purge' removes it all."
+  fi
+}
+
+cmd_self_update() {
+  need_root
+  local new
+  new=$(mktemp)
+  curl -fsSL --max-time 60 "$SOURCE/kelasor" -o "$new" || fail "The newest kelasor could not be downloaded."
+  bash -n "$new" || fail "The download is broken; nothing was changed."
+  install -m 755 "$new" "$COMMAND"
+  rm -f "$new"
+  ok "kelasor $("$COMMAND" version --short)"
+}
+
+cmd_version() {
+  if [[ ${1:-} == --short ]]; then echo "$KELASOR_VERSION"; return; fi
+  echo "kelasor $KELASOR_VERSION"
+  if [[ -f $DIR/.env ]]; then echo "platform $(saved VERSION)"; fi
+}
+
+# ── The daily look ───────────────────────────────────────────────────────
+
+install_cli_timer() {
+  cat >/etc/cron.d/kelasor <<CRON
+# kelasor: looks at the platform every morning and texts the system admin when something needs a hand.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+17 8 * * * root $COMMAND check --quiet >>/var/log/kelasor.log 2>&1
+CRON
+  chmod 644 /etc/cron.d/kelasor
+}
+
+# Prints what is wrong, one line each; texts it to the system admin (in Persian) with --notify.
+cmd_check() {
+  local notify="" quiet="" arg
+  for arg in "$@"; do
+    case $arg in --quiet) quiet=1 notify=1 ;; --notify) notify=1 ;; esac
+  done
+  need_root
+  need_installed
+  local found=() told=()
+  problem() { found+=("$1"); told+=("$2"); }
+
+  local used
+  used=$(df --output=pcent /var/lib/docker 2>/dev/null | tail -n 1 | tr -dc 0-9)
+  ((${used:-0} < 85)) || problem "The disk is ${used}% full" "دیسک سرور ${used}٪ پر است"
+
+  local service state services=(api worker panel caddy redis)
+  [[ -z $(saved COMPOSE_PROFILES) ]] || services+=(postgres)
+  for service in "${services[@]}"; do
+    state=$(compose ps --format '{{.State}}' "$service" 2>/dev/null | head -n 1)
+    [[ $state == running ]] || problem "$service is not running" "بخش $service سامانه کار نمی‌کند"
+  done
+
+  local age
+  age=$(in_api dist/cli/server.js backup-age 2>/dev/null || echo "")
+  if [[ $age =~ ^[0-9]+$ ]] && ((age > 13)); then problem "The last backup is $age hours old" "آخرین پشتیبان $age ساعت پیش گرفته شده است"; fi
+
+  local domain ends days
+  domain=$(saved DOMAIN)
+  if [[ -z $(saved TLS) ]]; then
+    ends=$(echo | timeout 10 openssl s_client -connect 127.0.0.1:443 -servername "$domain" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+    if [[ -n $ends ]]; then
+      days=$((($(date -d "$ends" +%s) - $(date +%s)) / 86400))
+      ((days > 14)) || problem "The https certificate ends in $days days" "گواهی https تا $days روز دیگر باطل می‌شود"
+    else
+      problem "The https certificate could not be read" "گواهی https خوانده نشد"
+    fi
+  fi
+
+  local remote skew
+  remote=$(curl -fsSI --max-time 10 https://ghcr.io 2>/dev/null | sed -n 's/^[Dd]ate: //p' | tr -d '\r')
+  if [[ -n $remote ]]; then
+    skew=$(($(date +%s) - $(date -d "$remote" +%s)))
+    ((${skew#-} < 120)) || problem "The clock is ${skew#-} seconds off" "ساعت سرور ${skew#-} ثانیه جابه‌جاست"
+  fi
+
+  # A newer version, for «درباره» in the panel.
+  local newest
+  newest=$(newest_version)
+  if [[ -n $newest && $newest != "$(saved VERSION)" ]]; then
+    printf '{"version":"%s","checkedAt":"%s"}\n' "$newest" "$(date -u +%FT%TZ)" >"$DIR/state/latest.json"
+    [[ -n $quiet ]] || echo "Version $newest is ready: kelasor update"
+  fi
+
+  if ((${#found[@]} == 0)); then
+    [[ -n $quiet ]] || ok "Everything looks fine."
+    return 0
+  fi
+  local line
+  for line in "${found[@]}"; do echo "- $line"; done
+  if [[ -n $notify ]]; then
+    local text
+    text="سامانه $domain: $(IFS='،'; echo "${told[*]}")"
+    in_api dist/cli/server.js tell-admins "$text" >/dev/null 2>&1 || echo "The text message to the admin was not sent."
+  fi
+  return 1
+}
+
+cmd_doctor() {
+  need_root
+  need_installed
+  say "Registry"
+  if [[ -n $(newest_version) ]]; then ok "The download key works; newest version $(newest_version)"
+  else warn "The versions could not be read: check the download key (kelasor install asks for it again after uninstall)."; fi
+  say "DNS"
+  find_ip
+  (SKIP_DNS="" check_dns "$(saved DOMAIN)") && ok "$(saved DOMAIN) points here ($PUBLIC_IP)"
+  say "Health"
+  cmd_check || true
+}
+
+# ── Live servers ─────────────────────────────────────────────────────────
+
+live_usage() {
+  cat <<TEXT
+kelasor liveserver install [options]   makes this server a live server (or updates it; its keys stay)
+  --domain NAME        address of this live server, e.g. live.dana.ir (its DNS must point here)
+  --platform URL       address of the platform, e.g. https://dana.ir
+  --capacity N         people at once this server is meant for (default: from its CPU cores)
+  --ip ADDRESS         public IPv4 of this server (default: found by itself)
+  --mirror HOST        registry the images come from (default: $MIRROR_DEFAULT)
+  --skip-dns-check     go on although the domain does not point here
+kelasor liveserver code | status | logs [livekit|egress] | restart | remove
+TEXT
+}
+
+live_saved() { saved_in "$LIVE_DIR" "$1"; }
+
+liveserver_install() {
+  local again="" domain platform capacity mirror
+  domain=$(live_saved DOMAIN) platform=$(live_saved PLATFORM) capacity=$(live_saved CAPACITY) mirror=$(live_saved REGISTRY)
+  PUBLIC_IP=${PUBLIC_IP:-$(live_saved NODE_IP)}
+  while (($#)); do
+    case $1 in
+      --domain) domain=${2:?}; shift 2 ;;
+      --platform | --api) platform=${2:?}; shift 2 ;;
+      --capacity) capacity=${2:?}; shift 2 ;;
+      --ip) PUBLIC_IP=${2:?}; shift 2 ;;
+      --mirror) mirror=${2:?}; shift 2 ;;
+      --skip-dns-check) SKIP_DNS=1; shift ;;
+      --again) again=1; shift ;;
+      -h | --help) live_usage; return ;;
+      *) live_usage >&2; fail "Unknown option: $1" ;;
+    esac
+  done
+  check_machine
+  # Beside the platform: its Caddy serves this address too, and the webhook stays inside the machine.
+  local beside=0
+  if is_installed; then
+    beside=1
+    platform=${platform:-https://$(saved DOMAIN)}
+  fi
+  [[ -n $domain ]] || domain=$(ask "Address of this live server (e.g. live.dana.ir)" --domain)
+  [[ -n $platform ]] || platform=$(ask "Address of the platform (e.g. https://dana.ir)" --platform)
+  domain=$(clean_domain "$domain")
+  platform=${platform%/}
+  platform=${platform%/api}
+  [[ $platform =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || fail "\"$platform\" is not an address like https://dana.ir"
+  mirror=${mirror#*://}
+  mirror=${mirror%/}
+  mirror=${mirror:-$MIRROR_DEFAULT}
+  # About what a class of one picture and many viewers takes, with room to spare; past 500 the network is full first.
+  if [[ -z $capacity ]]; then
+    capacity=$(($(nproc) * 75))
+    ((capacity <= 500)) || capacity=500
+  fi
+  [[ $capacity =~ ^[1-9][0-9]{1,5}$ ]] || fail "--capacity is a number from 10 up."
+
+  [[ -f $LIVE_DIR/.env ]] || check_disk 10
+  if [[ $beside == 0 && -z $again ]] && { is_taken t 80 || is_taken t 443; } && [[ ! -f $LIVE_DIR/.env ]]; then
+    fail "Another web server already uses port 80 or 443 here. A live server needs a machine of its own, or the platform beside it."
+  fi
+  if [[ ! -f $LIVE_DIR/.env ]]; then
+    ! is_taken t 7881 || fail "Port 7881 (TCP) is already in use."
+    ! is_taken u 7882 || fail "Port 7882 (UDP) is already in use."
+  fi
+  find_ip
+  check_dns "$domain"
+  install_docker
+
+  local key secret
+  key=$(live_saved LIVEKIT_API_KEY) secret=$(live_saved LIVEKIT_API_SECRET)
+  [[ -n $key ]] || key="LK$(random_hex 8)"
+  [[ -n $secret ]] || secret=$(random_hex 32)
+  local webhook="$platform/api/live/webhook" inner=""
+  if [[ $beside == 1 ]]; then
+    webhook="http://api:4000/api/live/webhook"
+    inner="http://livekit:7880"
+  fi
+
+  umask 077
+  mkdir -p "$LIVE_DIR"
+  cat >"$LIVE_DIR/.env" <<ENV
+DOMAIN=$domain
+PLATFORM=$platform
+CAPACITY=$capacity
+NODE_IP=$PUBLIC_IP
+REGISTRY=$mirror
+IS_BESIDE=$beside
+LIVEKIT_API_KEY=$key
+LIVEKIT_API_SECRET=$secret
+ENV
+  write_live_compose "$domain" "$mirror" "$webhook" "$beside"
+  printf '{"url":"wss://%s","inner":"%s","key":"%s","secret":"%s","capacity":%s}' "$domain" "$inner" "$key" "$secret" "$capacity" |
+    base64 -w0 | tr '+/' '-_' | tr -d '=' | sed 's/^/LIVE1./' >"$LIVE_DIR/code"
+  umask 022
+
+  # Without a larger buffer packets of voice and picture are lost in busy moments.
+  printf 'net.core.rmem_max = 5000000\nnet.core.wmem_max = 5000000\n' >/etc/sysctl.d/90-live-server.conf
+  sysctl -q -p /etc/sysctl.d/90-live-server.conf >/dev/null 2>&1 || true
+  (($(sysctl -n net.core.rmem_max 2>/dev/null || echo 0) >= 5000000)) || warn "The UDP buffer of the system could not be made larger (net.core.rmem_max)."
+
+  say "Downloading the images (about 2 GB the first time)"
+  local quiet=()
+  [[ -t 2 ]] || quiet=(--quiet)
+  live_compose pull "${quiet[@]}" || live_compose pull "${quiet[@]}" || fail "The images could not be downloaded from $mirror. Give another registry with --mirror."
+  live_compose up -d --remove-orphans --quiet-pull
+  if [[ $beside == 1 ]]; then
+    printf '%s {\n\t{$TLS}\n\treverse_proxy livekit:7880\n}\n' "$domain" >"$DIR/sites/live.caddy"
+    compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 || compose up -d --force-recreate caddy
+  else
+    rm -f "$DIR/sites/live.caddy" 2>/dev/null || true
+  fi
+  live_check "$domain" "$platform" "$beside"
+
+  [[ -z $again ]] || { ok "The live server at $domain is updated."; return; }
+  ok "The live server is ready."
+  echo
+  local ports="7881/tcp, 7882/udp"
+  [[ $beside == 1 ]] || ports="80/tcp, 443/tcp, $ports"
+  echo "Open these ports in the firewall of your provider: $ports"
+  echo "Paste this connection code in the panel (Settings → Connections). It holds the key of the server, so give it to no one else:"
+  echo
+  cat "$LIVE_DIR/code"
+  echo
+  echo
+  echo "To see it again: sudo kelasor liveserver code"
+}
+
+live_compose() { docker compose --project-directory "$LIVE_DIR" -f "$LIVE_DIR/compose.yaml" --env-file "$LIVE_DIR/.env" "$@"; }
+
+write_live_compose() {
+  local domain=$1 mirror=$2 webhook=$3 beside=$4 tls=""
+  # For trying it out on a machine no certificate can be had for.
+  [[ ${LIVE_SERVER_TLS:-} != internal ]] || tls="tls internal"
+  cat >"$LIVE_DIR/compose.yaml" <<YAML
+# Written by kelasor; 'kelasor liveserver install' writes it again.
+name: live-server
+
+x-service: &service
+  restart: unless-stopped
+  logging:
+    driver: local
+    options: { max-size: 20m, max-file: "5" }
+
+services:
+  # How the recorder gets its orders. Nothing in it is worth keeping.
+  live-redis:
+    <<: *service
+    image: $mirror/$REDIS_IMAGE
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+
+  livekit:
+    <<: *service
+    image: $mirror/$LIVEKIT_IMAGE
+    depends_on: [live-redis]
+    environment:
+      LIVEKIT_KEYS: "\${LIVEKIT_API_KEY}: \${LIVEKIT_API_SECRET}"
+      LIVEKIT_CONFIG: |
+        port: 7880
+        rtc:
+          # Voice and picture of everyone go through one UDP port; TCP is for networks that let no UDP out.
+          udp_port: 7882
+          tcp_port: 7881
+          node_ip: \${NODE_IP}
+          # The recorder sits next to it and cannot always reach the public address from inside.
+          advertise_internal_ip: true
+        redis:
+          address: live-redis:6379
+        # Who comes and goes (attendance), what is published and which recorded files are finished.
+        webhook:
+          api_key: \${LIVEKIT_API_KEY}
+          urls: ["$webhook"]
+        logging:
+          level: info
+    ports:
+      - "7881:7881"
+      - "7882:7882/udp"
+YAML
+  [[ $beside == 0 ]] || printf '    networks: [default, platform]\n' >>"$LIVE_DIR/compose.yaml"
+  cat >>"$LIVE_DIR/compose.yaml" <<YAML
+
+  # Writes every microphone, camera and shared screen of a recorded class to its own file, straight to the bucket.
+  egress:
+    <<: *service
+    image: $mirror/$EGRESS_IMAGE
+    depends_on: [livekit]
+    environment:
+      EGRESS_CONFIG_BODY: |
+        api_key: \${LIVEKIT_API_KEY}
+        api_secret: \${LIVEKIT_API_SECRET}
+        ws_url: ws://livekit:7880
+        redis:
+          address: live-redis:6379
+        # A track is copied, not encoded, so many fit on one machine.
+        cpu_cost:
+          track_cpu_cost: 0.1
+YAML
+  if [[ $beside == 1 ]]; then
+    cat >>"$LIVE_DIR/compose.yaml" <<YAML
+
+networks:
+  platform:
+    name: $PLATFORM_NETWORK
+    external: true
+YAML
+  else
+    cat >>"$LIVE_DIR/compose.yaml" <<YAML
+
+  # Gets the certificate and renews it by itself.
+  caddy:
+    <<: *service
+    image: $mirror/$CADDY_IMAGE
+    depends_on: [livekit]
+    ports:
+      - "80:80"
+      - "443:443"
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes:
+      - caddy_data:/data
+
+# Part of this file, so that another domain makes the container anew.
+configs:
+  caddyfile:
+    content: |
+      $domain {
+        $tls
+        reverse_proxy livekit:7880
+      }
+
+volumes:
+  caddy_data:
+YAML
+  fi
+}
+
+live_check() {
+  local domain=$1 platform=$2 beside=$3 i
+  say "Waiting for $domain"
+  for ((i = 0; i < 60; i++)); do
+    if curl -fsS ${LIVE_SERVER_TLS:+--insecure} --max-time 5 --resolve "$domain:443:127.0.0.1" "https://$domain/" >/dev/null 2>&1; then break; fi
+    sleep 2
+  done
+  if ((i == 60)); then
+    live_compose logs --tail 15 >&2
+    fail "https://$domain does not answer. Ports 80 and 443 have to be open for the certificate. After fixing it, run this again."
+  fi
+  [[ $beside == 0 ]] || return 0
+  # The platform refuses a message without a signature, which is how we know it is there.
+  local status
+  status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 -X POST "$platform/api/live/webhook" || true)
+  [[ $status == 401 ]] || warn "The platform did not answer at $platform (${status:-000}). Attendance and recordings need this server to reach it."
+}
+
+cmd_liveserver() {
+  local sub=${1:-help}
+  shift || true
+  case $sub in
+    install | update) liveserver_install "$@" ;;
+    code) need_root; [[ -f $LIVE_DIR/code ]] || fail "No live server here."; cat "$LIVE_DIR/code"; echo ;;
+    status) need_root; live_compose ps ;;
+    logs) need_root; live_compose logs --tail 100 -f "$@" ;;
+    restart) need_root; live_compose up -d --force-recreate ;;
+    remove)
+      need_root
+      [[ -f $LIVE_DIR/.env ]] || fail "No live server here."
+      echo "Turn this server off in the panel first, so its classes go elsewhere."
+      confirm "" "remove"
+      live_compose down --volumes
+      rm -rf "$LIVE_DIR" /etc/sysctl.d/90-live-server.conf "$DIR/sites/live.caddy"
+      ! is_installed || compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 || true
+      ok "The live server is gone from this machine."
+      ;;
+    *) live_usage ;;
+  esac
+}
+
+# ── Help ─────────────────────────────────────────────────────────────────
+
+usage() {
+  cat <<TEXT
+kelasor $KELASOR_VERSION: the platform and its live servers, on this server.
+
+  install              installs the platform (kelasor install --help)
+  update [VERSION]     backup, the new version, its migrations; goes back by itself if it does not start
+  versions             the versions there are, and which one runs
+  rollback [VERSION]   back to the version before the last update (--restore-backup: also its data)
+  status               what runs, and where
+  doctor               the download key, DNS and the daily checks, now
+  check                the daily checks (disk, services, backup, certificate, clock); --notify texts the admin
+  logs [SERVICE]       the logs of api, worker, panel, caddy, postgres or redis
+  restart [SERVICE]    starts them again
+  scale api=N ...      how many copies of api, worker and panel run
+  backup               a backup now, into the backup bucket
+  restore [NAME]       the backups there are; with a name, the database goes back to it
+  admin MOBILE NAME    makes someone system admin (when the only one lost their number)
+  sms < sms.json       another SMS service, when the one in use stopped working
+  config ...           show | domain NEW | panel-path NEW | tls auto|internal|own
+  recovery-code        the code that rebuilds this platform elsewhere
+  uninstall [--purge]  stops the platform (--purge: deletes its data on this server)
+  liveserver ...       install | code | status | logs | restart | remove
+  self-update          the newest kelasor
+  version              the version of kelasor and of the platform
+TEXT
+}
+
+main() {
+  local command=${1:-help}
+  shift || true
+  case $command in
+    install) cmd_install "$@" ;;
+    update) cmd_update "$@" ;;
+    versions) cmd_versions ;;
+    rollback) cmd_rollback "$@" ;;
+    status) cmd_status ;;
+    doctor) cmd_doctor ;;
+    check) cmd_check "$@" ;;
+    logs) cmd_logs "$@" ;;
+    restart) cmd_restart "$@" ;;
+    scale) cmd_scale "$@" ;;
+    backup) cmd_backup ;;
+    restore) cmd_restore "$@" ;;
+    admin) cmd_admin "$@" ;;
+    sms) cmd_sms ;;
+    config) cmd_config "$@" ;;
+    recovery-code) cmd_recovery_code ;;
+    uninstall) cmd_uninstall "$@" ;;
+    liveserver | live-server) cmd_liveserver "$@" ;;
+    self-update) cmd_self_update ;;
+    version | --version | -v) cmd_version "$@" ;;
+    help | --help | -h) usage ;;
+    *) usage >&2; fail "Unknown command: $command" ;;
+  esac
+}
+
+# Read to the end before anything runs, so a broken download does nothing.
+main "$@"
