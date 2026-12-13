@@ -1,115 +1,198 @@
-# kelasor
+<div align="center">
 
-فرمان `kelasor` سامانهٔ کلاسور و سرورهای لایو آن را روی سرور نصب می‌کند و نگه می‌دارد: نصب، به‌روزرسانی، برگشت به نسخهٔ قبل، پشتیبان، بازیابی و بررسی روزانه.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/logo-dark.svg">
+  <img src=".github/assets/logo.svg" alt="Kelasora" width="96">
+</picture>
 
-خود سامانه به صورت دو ایمیج خصوصی می‌آید. فقط همین فرمان عمومی است و کلید دانلود ایمیج‌ها همراه لایسنس داده می‌شود.
+# kelasora
 
-## نصب سامانه
+**One command that installs Kelasora on a server and looks after it.**
 
-1. **سرور:** اوبونتو ۲۲٫۰۴ یا ۲۴٫۰۴ (یا دبیان ۱۲ به بعد)، دست‌کم ۴ هسته، ۸ گیگابایت رم و ۴۰ گیگابایت دیسک، با IP عمومی.
-2. **دامنه:** یک رکورد A، مثلاً `dana.ir`، به IP همین سرور. همهٔ سامانه روی همین یک نشانی است:
+Install · update · roll back · back up · restore · live servers · daily checks
 
-   | نشانی | چه چیزی |
-   |---|---|
-   | `https://dana.ir` | سایت |
-   | `https://dana.ir/panel` | پنل (مسیرش قابل تغییر است) |
-   | `https://dana.ir/api` | API |
-   | `https://dana.ir/s/…` | پیوندهای ماندگار: فرم‌ها و استعلام گواهی (QR) |
+[![test](https://github.com/Kelasora/kelasora-cli/actions/workflows/test.yml/badge.svg)](https://github.com/Kelasora/kelasora-cli/actions/workflows/test.yml)
+![Ubuntu 22.04 · 24.04](https://img.shields.io/badge/Ubuntu-22.04%20·%2024.04-E95420?logo=ubuntu&logoColor=white)
+![Debian 12+](https://img.shields.io/badge/Debian-12%2B-A81D33?logo=debian&logoColor=white)
+![Bash](https://img.shields.io/badge/bash-only-4EAA25?logo=gnubash&logoColor=white)
 
-3. **درگاه‌ها** در دیوار آتش شرکت سرور: `80/tcp`، `443/tcp` و `443/udp`.
-4. **دستور:**
+</div>
 
-   ```bash
-   curl -fsSL https://raw.githubusercontent.com/Kelasora/kelasor/main/get.sh | sudo bash
-   sudo kelasor install
-   ```
+---
 
-   دامنه، مسیر پنل و کلید دانلود را می‌پرسد. Docker را نصب می‌کند، پایگاه داده را روی همین سرور می‌سازد، رمزها را تولید می‌کند و همه را بالا می‌آورد.
-5. **کد بازیابی** را بیرون از سرور نگه دارید. نصب تا تأیید شما جلو نمی‌رود.
-6. نشانی پنل را باز کنید. نصب‌کنندهٔ پنل لایسنس، مدیر سامانه، پیامک، باکت‌ها و نام و ظاهر را می‌پرسد.
-7. بعد از نصب‌کنندهٔ پنل، `sudo kelasor recovery-code` را دوباره بزنید. کد کامل نشانی باکت پشتیبان را هم دارد.
+Kelasora is a learning platform for schools and institutes: a website, a management panel, video lessons and live
+classes, all at one address. It ships as two private container images. This repository holds only the public part:
+the `kelasora` command that puts those images on a server and keeps them running. It holds no key and names no
+customer; the download key comes with the license.
 
-گزینه‌های نصب: `sudo kelasor install --help`. مثلاً `--database` برای پایگاه دادهٔ مدیریت‌شده، `--tls own` برای گواهی خودتان، و `--panel-path admin`.
+## Contents
 
-## کارهای روزانه
+- [Quick start](#quick-start)
+- [Everyday commands](#everyday-commands)
+- [Updates and rollbacks](#updates-and-rollbacks)
+- [Backups and recovery](#backups-and-recovery)
+- [Live servers](#live-servers)
+- [On the server](#on-the-server)
 
-```bash
-sudo kelasor status              # چه چیزی روشن است و کجا
-sudo kelasor update              # نسخهٔ تازه؛ تغییراتش را نشان می‌دهد و می‌پرسد
-sudo kelasor versions            # نسخه‌های موجود و نسخهٔ در حال اجرا
-sudo kelasor rollback            # برگشت به نسخهٔ پیش از آخرین به‌روزرسانی
-sudo kelasor logs api            # گزارش‌ها: api، worker، panel، caddy، postgres، redis
-sudo kelasor scale api=3 worker=2
-sudo kelasor backup              # پشتیبان همین حالا، در باکت پشتیبان
-sudo kelasor restore             # فهرست پشتیبان‌ها؛ با نام، برگرداندن یکی از آن‌ها
-sudo kelasor doctor              # کلید دانلود، DNS و بررسی روزانه، همین حالا
-sudo kelasor config domain new.ir
-sudo kelasor config panel-path admin
-sudo kelasor admin 09121234567 "نام و نام خانوادگی"
-sudo kelasor sms < sms.json
-sudo kelasor self-update
-```
+## Quick start
 
-### به‌روزرسانی
+**You need**
 
-`kelasor update` این کارها را به ترتیب انجام می‌دهد:
+| | |
+|---|---|
+| Server | Ubuntu 22.04 / 24.04 or Debian 12+, 4 cores, 8 GB RAM, 40 GB disk, a public IPv4 |
+| Domain | an `A` record such as `example.com` pointing at the server |
+| Ports | `80/tcp`, `443/tcp`, `443/udp` open in your provider's firewall |
+| License | a license code and a download key (`name:token`) |
 
-1. نسخهٔ تازه را دانلود می‌کند و تغییراتش را نشان می‌دهد.
-2. بعد از تأیید شما پشتیبان می‌گیرد.
-3. صفحهٔ «در حال به‌روزرسانی» را نشان می‌دهد.
-4. جدول‌های پایگاه داده را به‌روز می‌کند و نسخهٔ تازه را بالا می‌آورد.
-
-اگر نسخهٔ تازه بالا نیاید، نسخهٔ قبلی خودکار برمی‌گردد.
-
-هر نسخه طوری ساخته می‌شود که نسخهٔ قبلی روی جدول‌های تازه هم کار کند. برای همین `kelasor rollback` داده‌ای را از دست نمی‌دهد.
-
-اگر مشکل در خود داده باشد، `kelasor rollback --restore-backup` پایگاه داده را هم به پشتیبانِ پیش از به‌روزرسانی برمی‌گرداند. هر چه بعد از آن ثبت شده از بین می‌رود و برای همین نام دامنه را برای تأیید می‌پرسد.
-
-### بررسی روزانه
-
-هر روز ساعت ۸:۱۷ این موارد بررسی می‌شود: پر شدن دیسک، روشن بودن بخش‌ها، عمر آخرین پشتیبان، تاریخ انقضای گواهی https و درست بودن ساعت سرور.
-
-اگر مشکلی باشد، به مدیر سامانه پیامک می‌رود. اگر نسخهٔ تازه‌ای آمده باشد، در «درباره»ی پنل دیده می‌شود.
-
-### بازیابی روی سرور تازه
+**Run**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Kelasora/kelasor/main/get.sh | sudo bash
-sudo kelasor install --restore
+curl -fsSL https://raw.githubusercontent.com/Kelasora/kelasora-cli/main/get.sh | sudo bash
+sudo kelasora install
 ```
 
-کد بازیابی و کلید دانلود را می‌پرسد. آخرین پشتیبان را از باکت برمی‌گرداند و سامانه با همهٔ داده‌ها و همان دامنه بالا می‌آید. اگر IP عوض شده است، DNS را هم عوض کنید.
+`kelasora install` asks for the domain, the panel's path and the download key, then:
 
-## سرور لایو
+1. checks DNS and the ports,
+2. prepares the server (Docker, clock, swap, log limits),
+3. creates the secrets and a database on this server,
+4. starts everything behind Caddy with a Let's Encrypt certificate,
+5. shows a **recovery code** and waits until you confirm you kept it.
 
-صدا و تصویر کلاس‌ها روی سرورهای لایو است: LiveKit، سرویس ضبط (Egress)، Redis و Caddy برای https.
+Open the panel and finish the installer there: license, first admin, SMS service, the four storage buckets, live
+servers and the look. Then run `sudo kelasora recovery-code` once more; the full code also holds the backup bucket.
 
-1. **سرور:** دست‌کم ۲ هسته، ۴ گیگابایت رم و ۲۰ گیگابایت دیسک، با IP عمومی.
-2. **دامنه:** یک رکورد A، مثلاً `live.dana.ir`.
-3. **درگاه‌ها:** `80/tcp`، `443/tcp`، `7881/tcp` و `7882/udp`.
-4. **دستور:**
+**Everything lives at one address**
 
-   ```bash
-   curl -fsSL https://raw.githubusercontent.com/Kelasora/kelasor/main/get.sh | sudo bash -s -- \
-     liveserver install --domain live.dana.ir --platform https://dana.ir
-   ```
+| Address | What |
+|---|---|
+| `https://example.com` | the website |
+| `https://example.com/panel` | the panel (the path is yours to choose: `--panel-path admin`) |
+| `https://example.com/api` | the API |
+| `https://example.com/s/…` | lasting links: forms and certificate checks (printed QR codes keep working) |
 
-   پنل همین دستور را با نشانی درست نشان می‌دهد: «تنظیمات ← اتصال‌ها ← افزودن سرور لایو».
-5. **کد اتصال** را که با `LIVE1.` شروع می‌شود در پنل بچسبانید.
+<details>
+<summary><b>Install options</b></summary>
+
+```text
+--domain NAME        the one address of the platform (its DNS must point here)
+--panel-path PATH    where the panel opens (default: panel)
+--key NAME:KEY       the download key that came with the license
+--version V          a version other than the newest
+--database URL       a database of your own (postgres://…); by default one runs on this server
+--tls MODE           auto (Let's Encrypt) | internal (a test server) | own (/opt/kelasora/certs)
+--restore            a new server from the recovery code and the backup bucket
+--skip-dns-check     go on although the domain does not point here (behind a CDN)
+--ip ADDRESS         public IPv4 of this server (found by itself otherwise)
+--yes                ask nothing that has an answer already
+```
+
+</details>
+
+## Everyday commands
+
+| Command | What it does |
+|---|---|
+| `kelasora status` | what runs, and where |
+| `kelasora update [VERSION]` | shows the release notes, backs up, updates; goes back by itself if the new version does not start |
+| `kelasora versions` | the versions there are, and which one runs |
+| `kelasora rollback [VERSION]` | back to an earlier version (`--restore-backup` also brings its data back) |
+| `kelasora logs [SERVICE]` | logs of `api`, `worker`, `app`, `caddy`, `postgres` or `redis` |
+| `kelasora restart [SERVICE]` | starts them again |
+| `kelasora scale api=3 worker=2 app=1` | how many copies of each part run |
+| `kelasora backup` | a backup now, into the backup bucket |
+| `kelasora restore [NAME]` | lists the backups; with a name, restores one |
+| `kelasora doctor` | checks the download key, DNS and everything the daily check looks at |
+| `kelasora config domain NEW` | moves the platform to a new address |
+| `kelasora config panel-path NEW` | moves the panel; links under `/s` stay as they are |
+| `kelasora config tls auto\|internal\|own` | where the certificate comes from |
+| `kelasora admin MOBILE "NAME"` | a new system admin, when the only one lost their number |
+| `kelasora sms < sms.json` | another SMS service, when the one in use stopped working |
+| `kelasora recovery-code` | the code that rebuilds this platform on another server |
+| `kelasora uninstall [--purge]` | stops the platform (`--purge` also deletes its data here) |
+| `kelasora self-update` | the newest `kelasora` |
+
+All of them run as root (`sudo`). `kelasora help` lists them on the server.
+
+## Updates and rollbacks
+
+```text
+kelasora update
+  ├─ download the new version and show what it brings
+  ├─ back up the database                       (after you confirm)
+  ├─ show a maintenance page
+  ├─ migrate the tables, start the new version
+  └─ not healthy? the previous version comes back, with all its data
+```
+
+Every version is built so that the one before it still works on its tables: columns and tables are added first and
+dropped only one version later. That is why `kelasora rollback` loses nothing. When the data itself is the problem,
+`kelasora rollback --restore-backup` also restores the backup taken right before the update; it asks you to type
+the domain first, since anything written after that backup is lost.
+
+The panel's **About** page shows the running version, and a newer one once the daily check has seen it.
+
+## Backups and recovery
+
+- The platform backs up its database every 6 hours into the backup bucket, with a checksum beside each dump.
+  The last 14 days and one backup a month for a year are kept.
+- `kelasora restore NAME` checks the checksum and restores in one transaction: a restore that stops halfway changes
+  nothing.
+- **A lost server:** on a new one, the recovery code and the download key are all it takes.
+
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/Kelasora/kelasora-cli/main/get.sh | sudo bash
+  sudo kelasora install --restore
+  ```
+
+- **A monthly restore test** without touching the real server:
+  `kelasora install --restore --tls internal --skip-dns-check` on a spare one, then `kelasora uninstall --purge`.
+
+Every morning at 08:17 `kelasora check` looks at the disk, the services, the age of the last backup, the
+certificate and the clock, and texts the system admin when something needs a hand.
+
+## Live servers
+
+Live classes run on live servers of their own: LiveKit, its recorder (Egress), Redis and Caddy. Add as many as you
+need; the platform spreads classes across them and moves classes off one that fails.
+
+| | |
+|---|---|
+| Server | 2 cores, 4 GB RAM, 20 GB disk, a public IPv4 |
+| Domain | an `A` record such as `live.example.com` |
+| Ports | `80/tcp`, `443/tcp`, `7881/tcp`, `7882/udp` |
 
 ```bash
-sudo kelasor liveserver code      # نمایش دوبارهٔ کد اتصال
-sudo kelasor liveserver status
-sudo kelasor liveserver logs
-sudo kelasor liveserver install   # به‌روزرسانی؛ کلیدها و کد اتصال همان می‌مانند
-sudo kelasor liveserver remove    # اول در پنل خاموشش کنید تا کلاس‌ها جابه‌جا شوند
+curl -fsSL https://raw.githubusercontent.com/Kelasora/kelasora-cli/main/get.sh | sudo bash -s -- \
+  liveserver install --domain live.example.com --platform https://example.com
 ```
 
-اگر سرور لایو روی سرور خود سامانه باشد، Caddy سامانه نشانی آن را هم سرویس می‌دهد. در این حالت فقط `7881/tcp` و `7882/udp` اضافه باز می‌شوند.
+The panel shows this exact command under **Settings → Connections → Add live server**. It ends with a connection
+code starting with `LIVE1.`; paste it into the same form.
 
-## خوب است بدانید
+```bash
+sudo kelasora liveserver code      # the connection code again
+sudo kelasora liveserver status
+sudo kelasora liveserver logs      # livekit or egress
+sudo kelasora liveserver install   # updates it; its keys and code stay the same
+sudo kelasora liveserver remove    # turn it off in the panel first, so its classes move
+```
 
-- ایمیج‌های پایه (Postgres، Redis، Caddy، LiveKit) از `ghcr.io/kelasora/mirror` می‌آیند، چون Docker Hub از همه‌جا باز نمی‌شود. با `--mirror` می‌شود آینهٔ دیگری داد.
-- فایل‌های سامانه در `/opt/platform` و فایل‌های سرور لایو در `/opt/live-server` است. فقط root آن‌ها را می‌خواند.
-- هیچ فایلی از کاربران روی سرور نمی‌ماند. فایل‌ها، ویدئوها، ضبط کلاس‌ها و پشتیبان‌ها در باکت‌ها هستند.
-- کد بازیابی و کد اتصال کلیدهای سامانه را در خود دارند. به کسی ندهید.
+A live server on the platform's own machine needs the same command: it joins the platform's network, and the
+platform's Caddy serves its address. Only `7881/tcp` and `7882/udp` are opened in addition.
+
+## On the server
+
+| Path | What |
+|---|---|
+| `/usr/local/bin/kelasora` | this command |
+| `/opt/kelasora` | the platform: `.env` (root only), the files of each version, certificates |
+| `/opt/kelasora-live` | a live server |
+| `/etc/cron.d/kelasora` | the daily check; its log is `/var/log/kelasora.log` |
+
+- No file of a user is kept on the server. Files, videos, class recordings and backups live in the buckets.
+- The base images (Postgres, Redis, Caddy, LiveKit) come from the public mirror `ghcr.io/kelasora/mirror`, since
+  Docker Hub is not reachable everywhere. A live server takes another one with `--mirror`.
+- The recovery code and the connection code carry the platform's keys. Keep them somewhere safe and give them to no
+  one.
