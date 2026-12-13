@@ -1,0 +1,28 @@
+# Installs on a real machine, the way the README says.
+name: test
+on:
+  push:
+  pull_request:
+
+jobs:
+  install:
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash # stops at a failure inside a pipe too
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck install.sh
+      - name: Install
+        run: |
+          echo "203.0.113.9 live.example.test" | sudo tee -a /etc/hosts
+          sudo LIVE_SERVER_TLS=internal bash -s -- --domain live.example.test --api https://api.example.test --ip 203.0.113.9 < install.sh | grep -v '^LIVE1'
+      - name: A second run keeps the code
+        run: |
+          before=$(sudo live-server code | sha256sum)
+          sudo LIVE_SERVER_TLS=internal bash -s < install.sh | grep -v '^LIVE1'
+          [[ $before == "$(sudo live-server code | sha256sum)" ]]
+      - run: sudo live-server status
