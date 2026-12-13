@@ -43,7 +43,7 @@ customer; the download key comes with the license.
 | Server | Ubuntu 22.04 / 24.04 or Debian 12+, 4 cores, 8 GB RAM, 40 GB disk, a public IPv4 |
 | Domain | an `A` record such as `example.com` pointing at the server |
 | Ports | `80/tcp`, `443/tcp`, `443/udp` open in your provider's firewall |
-| License | a license code and a download key (`name:token`) |
+| License | a license code and a download key (`name:token`), both given by Kelasora with the license |
 
 **Run**
 
@@ -60,7 +60,7 @@ sudo kelasora install
 4. starts everything behind Caddy with a Let's Encrypt certificate,
 5. shows a **recovery code** and waits until you confirm you kept it.
 
-Open the panel and finish the installer there: license, first admin, SMS service, the four storage buckets, live
+Open the panel (`https://example.com/panel`) and finish the installer there: license, first admin, SMS service, the four storage buckets, live
 servers and the look. Then run `sudo kelasora recovery-code` once more; the full code also holds the backup bucket.
 
 **Everything lives at one address**
@@ -89,6 +89,10 @@ servers and the look. Then run `sudo kelasora recovery-code` once more; the full
 ```
 
 </details>
+
+**Later:** `sudo kelasora update` brings a new version, `sudo kelasora status` shows what runs, `sudo kelasora doctor`
+checks everything. The license is checked with Kelasora on install and every few minutes after; if it ends, the
+system shows only that, under its own name and logo, until it is renewed.
 
 ## Everyday commands
 
