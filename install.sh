@@ -40,7 +40,7 @@ TEXT
 # ── What is asked ────────────────────────────────────────────────────────
 
 # A value of an earlier run; empty when there is none.
-saved() { [[ -f $DIR/.env ]] && sed -n "s/^$1=//p" "$DIR/.env" | head -n 1 || true; }
+saved() { [[ ! -f $DIR/.env ]] || sed -n "s/^$1=//p" "$DIR/.env"; }
 
 # The script itself comes in through stdin, so questions go to the terminal.
 ask() {
@@ -357,7 +357,7 @@ check_running() {
     sleep 2
   done
   if ! answers; then
-    docker compose logs --tail 15 "$([[ $IS_BESIDE == 1 ]] && echo livekit || echo caddy)" >&2
+    docker compose logs --tail 15 >&2
     fail "https://$DOMAIN does not answer. Ports 80 and 443 have to be open for the certificate. After fixing it, run this again."
   fi
   # That nginx looks for new containers every few seconds.
@@ -383,8 +383,9 @@ main() {
 
   say "The live server is ready."
   echo
-  [[ $IS_BESIDE == 1 ]] && echo "Open these ports in the firewall of your provider: 7881/tcp, 7882/udp" ||
-    echo "Open these ports in the firewall of your provider: 80/tcp, 443/tcp, 7881/tcp, 7882/udp"
+  local ports="7881/tcp, 7882/udp"
+  [[ $IS_BESIDE == 1 ]] || ports="80/tcp, 443/tcp, $ports"
+  echo "Open these ports in the firewall of your provider: $ports"
   echo "Paste this connection code in the panel. It holds the key of the server, so give it to no one else:"
   echo
   cat "$DIR/code"
