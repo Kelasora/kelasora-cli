@@ -197,6 +197,31 @@ registry_login() {
   umask 022
 }
 
+# Whether the key may read the platform's images, asked of the registry itself (no Docker needed yet).
+key_works() {
+  local key=$1 host=${2%%/*} org=${2#*/} bearer
+  [[ $key =~ ^[^:[:space:]]+:[^[:space:]]+$ ]] || return 1
+  bearer=$(curl -fsS --max-time 20 -u "$key" "https://$host/token?scope=repository:$org/kelasora-api:pull" 2>/dev/null |
+    sed -nE 's/.*"token":"([^"]+)".*/\1/p') || return 1
+  [[ -n $bearer ]] &&
+    curl -fsS -o /dev/null --max-time 20 -H "Authorization: Bearer $bearer" "https://$host/v2/$org/kelasora-api/tags/list"
+}
+
+# Asks for the download key until the registry takes it (three tries); --key is checked the same way.
+ask_key() {
+  local key=$1 try
+  for try in 1 2 3; do
+    [[ -n $key ]] || key=$(ask_secret "Download key (name:key, from the license; it does not show as you type)" --key)
+    if key_works "$key" "$REGISTRY_DEFAULT"; then printf '%s' "$key"; return; fi
+    if [[ -z $key ]]; then warn "No key was typed."
+    elif [[ $key != *:* ]]; then warn "The download key looks like name:key."
+    else warn "${REGISTRY_DEFAULT%%/*} did not take this key (wrong, expired, or no read:packages)."; fi
+    has_tty || break
+    key=""
+  done
+  fail "The download key did not work. Check it, or ask for a new one."
+}
+
 # The versions on the registry, oldest first ("1.0.0" …). Empty when they cannot be read.
 remote_versions() {
   local key registry repo host token
@@ -367,7 +392,8 @@ cmd_install() {
   [[ -n $domain ]] || domain=$(ask "The address of the platform (e.g. example.com)" --domain)
   domain=$(clean_domain "$domain")
   panel_path=$(clean_panel_path "${panel_path:-panel}")
-  [[ -n $key ]] || key=$(ask_secret "Download key (name:key, from the license)" --key)
+  key=$(ask_key "$key")
+  ok "The download key works"
   tls_mode=${tls_mode:-auto}
   [[ $tls_mode =~ ^(auto|internal|own)$ ]] || fail "--tls is auto, internal or own."
 
