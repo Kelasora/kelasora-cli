@@ -206,14 +206,14 @@ registry_login() {
 # if so, the domain it is for and the key the images are downloaded with. Prints the hub's answer (JSON); exits 1 with
 # the hub's refusal (JSON) when it says no, and 2 when it cannot be reached.
 hub_download() {
-  local code=$1 hub=$2 version=${3:-} answer status
+  local code=$1 hub=$2 version=${3:-} answer http
   answer=$(curl -sS --max-time 30 -w '\n%{http_code}' -H 'content-type: application/json' \
     -d "{\"code\":\"$code\"${version:+,\"version\":\"$version\"}}" "$hub/api/licenses/download" 2>/dev/null) || return 2
-  status=${answer##*$'\n'}
+  http=${answer##*$'\n'}
   answer=${answer%$'\n'*}
   printf '%s' "$answer"
-  [[ $status == 200 ]] && return 0
-  [[ $status == 403 || $status == 400 || $status == 503 ]] && return 1
+  [[ $http == 200 ]] && return 0
+  [[ $http == 403 || $http == 400 || $http == 503 ]] && return 1
   return 2
 }
 
