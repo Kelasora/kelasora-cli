@@ -31,6 +31,7 @@ customer: everything else comes from the license code.
 - [Everyday commands](#everyday-commands)
 - [Updates and rollbacks](#updates-and-rollbacks)
 - [Backups and recovery](#backups-and-recovery)
+- [Taking it off a server](#taking-it-off-a-server)
 - [Live servers](#live-servers)
 - [On the server](#on-the-server)
 
@@ -60,10 +61,13 @@ Then it:
 2. prepares the server (Docker, clock, swap, log limits),
 3. creates the secrets and a database on this server,
 4. starts everything behind Caddy with a Let's Encrypt certificate,
-5. shows a **recovery code** and waits until you confirm you kept it.
+5. prints a **setup link** and waits.
 
-Open the panel (`https://example.com/panel`) and finish the installer there: the same license code, first admin,
-SMS service, the four storage buckets, live servers and the look. Then run `sudo kelasora recovery-code` once more; the full code also holds the backup bucket.
+Open the link in your browser and finish there: first admin, SMS service, the four storage buckets, live servers and
+the look. The link stands for the license code, so nothing is typed twice; it stops working once you are done.
+
+Back in the terminal, the **recovery code** appears, once and whole. Keep it outside the server. If the terminal was
+closed in the meantime, `sudo kelasora setup` shows the link again and goes on from there.
 
 **Everything lives at one address**
 
@@ -102,6 +106,7 @@ install stops until Kelasora approves it; a system moved to a new server keeps r
 
 | Command | What it does |
 |---|---|
+| `kelasora setup` | the link to finish an installation in the browser, then the recovery code |
 | `kelasora status` | what runs, and where |
 | `kelasora update [VERSION]` | shows the release notes, backs up, updates; goes back by itself if the new version does not start |
 | `kelasora versions` | the versions there are, and which one runs |
@@ -118,7 +123,7 @@ install stops until Kelasora approves it; a system moved to a new server keeps r
 | `kelasora admin MOBILE "NAME"` | a new system admin, when the only one lost their number |
 | `kelasora sms < sms.json` | another SMS service, when the one in use stopped working |
 | `kelasora recovery-code` | the code that rebuilds this platform on another server |
-| `kelasora uninstall [--purge]` | stops the platform (`--purge` also deletes its data here) |
+| `kelasora uninstall [--purge]` | stops the platform; `--purge` takes all of it off this server ([more](#taking-it-off-a-server)) |
 | `kelasora self-update` | the newest `kelasora` |
 
 All of them run as root (`sudo`). `kelasora help` lists them on the server.
@@ -147,7 +152,8 @@ The panel's **About** page shows the running version, and a newer one once the d
   The last 14 days and one backup a month for a year are kept.
 - `kelasora restore NAME` checks the checksum and restores in one transaction: a restore that stops halfway changes
   nothing.
-- **A lost server:** on a new one, the recovery code and the license code are all it takes (Kelasora approves the new server).
+- **A lost server:** on a new one, the recovery code is all it takes; it holds the license code too (Kelasora approves the new server).
+- `kelasora doctor` says whether the code you kept is still the right one: another backup bucket, domain or panel path makes a new one.
 
   ```bash
   curl -fsSL https://raw.githubusercontent.com/Kelasora/kelasora-cli/main/get.sh | sudo bash
@@ -159,6 +165,20 @@ The panel's **About** page shows the running version, and a newer one once the d
 
 Every morning at 08:17 `kelasora check` looks at the disk, the services, the age of the last backup, the
 certificate and the clock, and texts the system admin when something needs a hand.
+
+## Taking it off a server
+
+| Command | What it does |
+|---|---|
+| `kelasora uninstall` | stops the platform; the database and settings stay, `kelasora restart` starts it again |
+| `kelasora uninstall --purge` | takes everything of Kelasora off this server |
+
+`--purge` lists what goes and asks you to type the domain. Then it takes a last backup into the backup bucket, shows the
+recovery code if you have not kept it yet, and deletes the containers, database, live server on the same machine, images,
+settings, certificates, logs and the `kelasora` command. If the last backup fails, nothing is deleted;
+`--no-backup` goes on without one. It also clears an installation that stopped halfway.
+
+What stays: the files and backups in your buckets, Docker, swap, firewall rules, and anything else on the server.
 
 ## Live servers
 

@@ -9,7 +9,7 @@
 # update brings the ones that fit it. Everything this command was told is in /opt/kelasora/.env.
 set -euo pipefail
 
-KELASORA_VERSION=1.0.0
+KELASORA_VERSION=1.1.0
 SOURCE=https://raw.githubusercontent.com/Kelasora/kelasora-cli/main
 COMMAND=/usr/local/bin/kelasora
 
@@ -339,14 +339,15 @@ record() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$DIR/state/history"; }
 
 # ── Recovery code ────────────────────────────────────────────────────────
 
-# Everything that rebuilds this platform on another server, with its backups: the secrets that seal the database
-# and, once the installer in the panel is done, the backup bucket.
+# Everything that rebuilds this platform on another server, with its backups: the license code, the secrets that seal
+# the database, and the backup bucket. Only a whole one is ever shown, so it fails until the installer in the panel is done.
 recovery_code() {
-  local place="null"
-  place=$(in_api dist/cli/server.js backup-place 2>/dev/null) || place="null"
-  [[ $place == "{"* ]] || place="null"
-  printf '{"domain":"%s","panelPath":"%s","authSecret":"%s","jwtKey":"%s","backup":%s}' \
-    "$(saved DOMAIN)" "$(saved PANEL_PATH)" "$(saved AUTH_SECRET)" "$(saved AUTH_JWT_PRIVATE_KEY)" "$place" |
+  local place
+  place=$(in_api dist/cli/server.js backup-place 2>/dev/null) && [[ $place == "{"* ]] ||
+    fail "The backup bucket could not be read, and a recovery code without it would rebuild nothing. See: kelasora logs api"
+  printf '{"domain":"%s","panelPath":"%s","license":"%s","authSecret":"%s","jwtKey":"%s","backup":%s}' \
+    "$(saved DOMAIN)" "$(saved PANEL_PATH)" "$(cat "$DIR/.license" 2>/dev/null || true)" \
+    "$(saved AUTH_SECRET)" "$(saved AUTH_JWT_PRIVATE_KEY)" "$place" |
     gzip -9 | base64 -w0 | tr '+/' '-_' | tr -d '=' | sed 's/^/KELASORA1./'
 }
 
@@ -359,25 +360,99 @@ read_recovery_code() {
   printf '%s' "$code" | base64 -d 2>/dev/null | gunzip 2>/dev/null || fail "This recovery code is broken; copy it again, whole."
 }
 
-recovery_code_has_place() { [[ $(read_recovery_code "$1") == *'"backup":{'* ]] && echo 1 || echo 0; }
-
 json_field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" <<<"$2"; }
 
+# Which code was kept outside this server (its fingerprint only), to say so when another one is needed.
+mark_recovery_code() { sha256sum <<<"$1" >"$DIR/.recovery-kept" && chmod 600 "$DIR/.recovery-kept"; }
+is_recovery_code_kept() { [[ -f $DIR/.recovery-kept && $(sha256sum <<<"$1") == "$(cat "$DIR/.recovery-kept")" ]]; }
+
 show_recovery_code() {
-  local code
-  HAS_BACKUP_PLACE=""
-  code=$(recovery_code)
-  [[ $(recovery_code_has_place "$code") == 1 ]] && HAS_BACKUP_PLACE=1
+  local code stored=""
+  code=$(recovery_code) || exit 1
+  # Into a file or another program: only the code.
+  if [[ ! -t 1 ]]; then
+    printf '%s\n' "$code"
+    mark_recovery_code "$code"
+    return
+  fi
   echo
   echo "Recovery code: keep it OUTSIDE this server (a password manager, a printed sheet in a safe)."
-  echo "With it and the backup bucket, 'kelasora install --restore' rebuilds everything on a new server."
+  echo "If this server is ever lost, 'kelasora install --restore' asks for this one code and brings everything back."
   echo "It holds the keys of the system: whoever has it can read the backups."
   echo
   echo "$code"
   echo
-  if [[ -z $HAS_BACKUP_PLACE ]]; then
-    echo "The backup bucket is not set up yet. After the installer in the panel, run 'sudo kelasora recovery-code' again for the whole code."
+  if [[ -z ${YES:-} ]] && has_tty; then
+    while [[ $stored != stored ]]; do stored=$(ask 'Type "stored" once the code is kept outside this server' "confirmation"); done
   fi
+  mark_recovery_code "$code"
+}
+
+# ── The installer in the browser ─────────────────────────────────────────
+
+setup_is_done() {
+  local answer
+  answer=$(compose exec -T api wget -qO- http://127.0.0.1:4000/api/setup 2>/dev/null) || return 1
+  [[ $answer == *'"isComplete":true'* ]]
+}
+
+# The link to the installer in the panel. It carries a key of its own that stands for the license code typed here.
+setup_link() {
+  local url
+  url="https://$(saved DOMAIN)/$(saved PANEL_PATH)/setup"
+  # Versions before 1.0.2 know no link; their installer asks for the license code.
+  if grep -q SETUP_KEY "$DIR/compose.yaml"; then url+="#SETUP.$(saved SETUP_KEY)"; fi
+  printf '%s' "$url"
+}
+
+# The second half of an installation: the link, then a wait until the browser is done, then the recovery code, whole.
+finish_in_browser() {
+  if setup_is_done; then
+    ok "The installation is finished: https://$(saved DOMAIN)/$(saved PANEL_PATH)"
+  else
+    # A platform installed by an earlier kelasora has no link yet.
+    if [[ -z $(saved SETUP_KEY) && -f $DIR/.license ]]; then
+      keep LICENSE_CODE "$(cat "$DIR/.license")"
+      keep SETUP_KEY "$(random_hex 16)"
+      compose up -d api
+      healthy "$(saved VERSION)" || fail "The platform does not answer. See: kelasora logs api"
+    fi
+    echo
+    echo "Now open this link in your browser and finish there (first admin, SMS service, the four buckets, name and look):"
+    echo
+    echo "  $(setup_link)"
+    echo
+    if grep -q SETUP_KEY "$DIR/compose.yaml"; then
+      echo "It does not ask for the license again. Until you are done, whoever has this link can set up the system: give it to no one."
+    else
+      echo "It asks for the same license code once more."
+    fi
+    if [[ -n ${YES:-} ]] || ! has_tty || [[ ! -t 1 ]]; then
+      echo "When it is finished, run: sudo kelasora recovery-code"
+      return 0
+    fi
+    echo "Leave this window open: it waits, then shows the recovery code. If it closes, go on with: sudo kelasora setup"
+    trap 'echo; echo "Go on whenever you like with: sudo kelasora setup"; exit 130' INT
+    until setup_is_done; do sleep 5; done
+    trap - INT
+    echo
+    ok "The installation is finished."
+  fi
+  close_setup_link
+  show_recovery_code
+}
+
+# The link works no more once the installation is finished; its key and the license code need not stay here either.
+close_setup_link() {
+  [[ -z $(saved SETUP_KEY) ]] || keep SETUP_KEY ""
+  [[ -z $(saved LICENSE_CODE) ]] || keep LICENSE_CODE ""
+}
+
+cmd_setup() {
+  need_root
+  need_installed
+  healthy "$(saved VERSION)" || fail "The platform does not answer. See: kelasora status, kelasora logs api"
+  finish_in_browser
 }
 
 # ── install ──────────────────────────────────────────────────────────────
@@ -415,13 +490,19 @@ cmd_install() {
     esac
   done
   check_machine
-  ! is_installed || fail "The platform is already installed here (kelasora status). To start over: kelasora uninstall."
+  ! is_installed || fail "The platform is already installed here (kelasora status). To finish an installation: kelasora setup. To start over: kelasora uninstall --purge."
 
   local recovered=""
   if [[ -n $restore ]]; then
     code=$(ask "Recovery code (KELASORA1.…)" "--restore needs the recovery code")
     recovered=$(read_recovery_code "$code")
     panel_path=${panel_path:-$(json_field panelPath "$recovered")}
+    # Codes made before 1.1.0 do not hold the license; then it is asked for.
+    license=${license:-$(json_field license "$recovered")}
+  else
+    # A new database cannot take over the files of an old one: its password is another.
+    [[ -n $database ]] || ! has_old_data ||
+      fail "The database of an earlier installation is still on this server. Remove it first with: sudo kelasora uninstall --purge"
   fi
 
   # The license first: nothing is installed for a code Kelasora does not accept on this server.
@@ -457,7 +538,7 @@ cmd_install() {
   keep REGISTRY "$registry"
   keep MIRROR "$MIRROR_DEFAULT"
   registry_login "$key" "$registry"
-  # Kept for updates, which ask the hub again; the installer in the panel asks for the same code.
+  # Kept for updates, which ask the hub again, and for the recovery code.
   (umask 077 && printf '%s\n' "$LICENSE" >"$DIR/.license")
   if [[ -z $version ]]; then
     version=$(newest_version)
@@ -482,6 +563,10 @@ cmd_install() {
     own) keep TLS "tls /certs/fullchain.pem /certs/privkey.pem" ;;
     *) keep TLS "" ;;
   esac
+  if [[ -z $recovered ]]; then
+    keep LICENSE_CODE "$LICENSE"
+    keep SETUP_KEY "$(random_hex 16)"
+  fi
   if [[ -n $database ]]; then
     keep DATABASE_URL "$database"
   else
@@ -518,18 +603,14 @@ cmd_install() {
   install_cli_timer
   [[ ! -f $LIVE_DIR/.env ]] || liveserver_install --again
 
-  local url="https://$domain/$panel_path"
   ok "Version $version runs at https://$domain"
   if [[ -z $recovered ]]; then
-    show_recovery_code
-    if [[ -z ${YES:-} ]]; then
-      local stored=""
-      while [[ $stored != stored ]]; do stored=$(ask 'Type "stored" once the code is kept outside this server' "confirmation"); done
-    fi
-    echo
-    echo "Now open $url : the installer asks for the same license code, then the first admin, the SMS service and the buckets."
+    finish_in_browser
   else
-    echo "Everything is back at $url"
+    # The code just used stays good, unless it was made by an earlier version and lacks something.
+    if [[ $(recovery_code 2>/dev/null) == "$(tr -d '[:space:]' <<<"$code")" ]]; then mark_recovery_code "$(recovery_code)"; fi
+    ok "Everything is back at https://$domain/$panel_path"
+    [[ -f $DIR/.recovery-kept ]] || echo "A new recovery code replaces the old one: sudo kelasora recovery-code"
   fi
 }
 
@@ -660,6 +741,13 @@ cmd_status() {
     echo
     echo "Live server at $(saved_in "$LIVE_DIR" DOMAIN)"
   fi
+  if ! setup_is_done; then
+    echo
+    warn "The installation is not finished in the browser yet, or the API does not answer. Go on with: sudo kelasora setup"
+  elif [[ ! -f $DIR/.recovery-kept ]]; then
+    echo
+    warn "The recovery code was not kept yet. See it with: sudo kelasora recovery-code"
+  fi
 }
 
 cmd_logs() { need_root; need_installed; compose logs --tail 200 -f "$@"; }
@@ -668,6 +756,8 @@ cmd_restart() {
   need_root
   need_installed
   compose up -d --force-recreate "$@"
+  # 'kelasora uninstall' takes the daily check away.
+  [[ -f /etc/cron.d/kelasora ]] || install_cli_timer
 }
 
 cmd_scale() {
@@ -775,23 +865,134 @@ cmd_config() {
   esac
 }
 
-cmd_recovery_code() { need_root; need_installed; show_recovery_code; }
+cmd_recovery_code() {
+  need_root
+  need_installed
+  setup_is_done || fail "There is no recovery code before the installation is finished in the browser. Go on with: sudo kelasora setup"
+  close_setup_link
+  show_recovery_code
+}
+
+# ── Taking it away ───────────────────────────────────────────────────────
+
+PROJECT=kelasora
+
+# What Docker has of the platform, also when an installation stopped halfway and left no compose.yaml.
+ours() {
+  case $1 in
+    containers) docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" ;;
+    volumes) docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT" ;;
+    networks) docker network ls -q --filter "label=com.docker.compose.project=$PROJECT" ;;
+    # The platform and the base images around it; never those of anything else on this server.
+    images)
+      docker images --format '{{.Repository}}:{{.Tag}}' |
+        grep -E "^($REGISTRY_DEFAULT|$(saved REGISTRY))/kelasora-(api|app):|^($MIRROR_DEFAULT|$(saved MIRROR))/" | sort -u || true
+      ;;
+  esac 2>/dev/null
+}
+
+has_old_data() { command -v docker >/dev/null && [[ $(ours volumes) == *postgres_data* ]]; }
+
+uninstall_usage() {
+  cat <<TEXT
+kelasora uninstall             stops the platform; its database and settings stay, 'kelasora restart' starts it again
+kelasora uninstall --purge     takes everything of Kelasora off this server, after a last backup
+  --no-backup                  without the last backup
+  --yes                        ask nothing
+TEXT
+}
 
 cmd_uninstall() {
+  local purge="" no_backup=""
+  while (($#)); do
+    case $1 in
+      --purge) purge=1; shift ;;
+      --no-backup) no_backup=1; shift ;;
+      --yes) YES=1; shift ;;
+      -h | --help) uninstall_usage; return ;;
+      *) uninstall_usage >&2; fail "Unknown option: $1" ;;
+    esac
+  done
   need_root
-  is_installed || fail "The platform is not installed here."
-  if [[ ${1:-} == --purge ]]; then
-    warn "--purge deletes the database on this server and everything this command kept. Files in the buckets stay."
-    confirm "This cannot be undone." "$(saved DOMAIN)"
-    compose down --volumes --remove-orphans
-    rm -rf "$DIR" /etc/cron.d/kelasora
-    ok "The platform and its data are gone from this server."
-  else
-    confirm "The platform stops; its database and settings stay on this server." "uninstall"
-    compose down --remove-orphans
-    rm -f /etc/cron.d/kelasora
-    ok "Stopped. 'kelasora update' or 'kelasora restart' starts it again; 'kelasora uninstall --purge' removes it all."
+  if [[ -n $purge ]]; then purge_everything "$no_backup"; return; fi
+  need_installed
+  confirm "The platform stops; its database and settings stay on this server." "uninstall"
+  compose down --remove-orphans
+  rm -f /etc/cron.d/kelasora
+  ok "Stopped. 'kelasora restart' starts it again; 'kelasora uninstall --purge' takes everything off this server."
+}
+
+# The last backup, with the recovery code that opens it. Stops the purge when there should be one and it fails.
+backup_before_purge() {
+  local services=(redis) key rc=0
+  [[ -z $(saved COMPOSE_PROFILES) ]] || services+=(postgres)
+  say "Taking a last backup into the backup bucket"
+  compose up -d --wait "${services[@]}" >/dev/null 2>&1 || true
+  key=$(in_api dist/cli/server.js backup) || rc=$?
+  # 4: the installer never came to the backup bucket, so there is nothing to keep either.
+  if ((rc == 4)); then warn "No backup: the installation was never finished."; return 0; fi
+  ((rc == 0)) || fail "The last backup did not work, so nothing was deleted. To delete without one: kelasora uninstall --purge --no-backup"
+  ok "Backup: $key"
+  local code
+  code=$(recovery_code) || exit 1
+  is_recovery_code_kept "$code" || show_recovery_code
+}
+
+purge_everything() {
+  local no_backup=$1 domain has_live=""
+  domain=$(saved DOMAIN)
+  command -v docker >/dev/null || fail "Docker is not on this server, so neither is the platform."
+  docker info >/dev/null 2>&1 || fail "Docker is not running (systemctl status docker)."
+  [[ ! -f $LIVE_DIR/.env ]] || has_live=1
+  if [[ ! -d $DIR && -z $(ours containers)$(ours volumes) ]]; then
+    [[ -z $has_live ]] || fail "Only a live server is here. Take it away with: kelasora liveserver remove"
+    fail "Nothing of the platform is on this server."
   fi
+
+  echo "This deletes from this server, for good:"
+  if is_installed && [[ -z $(saved COMPOSE_PROFILES) ]]; then echo "  - the platform of $domain (your own database, given with --database, stays)"
+  else echo "  - the platform${domain:+ of $domain} and its database"; fi
+  [[ -z $has_live ]] || echo "  - the live server at $(live_saved DOMAIN)"
+  echo "  - its settings, secrets, certificates, logs and images, and the kelasora command"
+  echo "It leaves: the files and backups in your buckets, Docker, and anything else on this server."
+  # An installation that stopped early may not know its domain yet.
+  confirm "This cannot be undone." "${domain:-purge}"
+
+  if [[ -z $no_backup ]] && is_installed; then backup_before_purge; fi
+
+  say "Deleting"
+  if [[ -n $has_live ]]; then
+    live_compose down --volumes --remove-orphans --rmi all >/dev/null 2>&1 || warn "Some of the live server could not be deleted (docker ps -a)."
+    rm -rf "$LIVE_DIR" /etc/sysctl.d/90-kelasora-live.conf
+  fi
+  local found
+  mapfile -t found < <(ours containers)
+  ((${#found[@]} == 0)) || docker rm -f "${found[@]}" >/dev/null
+  mapfile -t found < <(ours volumes)
+  ((${#found[@]} == 0)) || docker volume rm "${found[@]}" >/dev/null
+  mapfile -t found < <(ours networks)
+  ((${#found[@]} == 0)) || docker network rm "${found[@]}" >/dev/null || true
+  # Not by force: an image that something else here runs on stays.
+  local image
+  while read -r image; do
+    [[ -z $image ]] || docker rmi "$image" >/dev/null 2>&1 || true
+  done < <(ours images)
+  if [[ -f $DIR/.registry ]]; then
+    local registry
+    registry=$(saved REGISTRY)
+    registry=${registry:-$REGISTRY_DEFAULT}
+    docker logout "${registry%%/*}" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$DIR" /etc/cron.d/kelasora /var/log/kelasora.log
+  if [[ -f /etc/systemd/journald.conf.d/90-kelasora.conf ]]; then
+    rm -f /etc/systemd/journald.conf.d/90-kelasora.conf
+    systemctl restart systemd-journald >/dev/null 2>&1 || true
+  fi
+  rm -f "$COMMAND"
+
+  ok "Nothing of Kelasora is left on this server."
+  echo "To install again here: curl -fsSL $SOURCE/get.sh | sudo bash && sudo kelasora install"
+  echo "The same license works again on this server; on another one Kelasora approves it first."
 }
 
 cmd_self_update() {
@@ -899,6 +1100,12 @@ cmd_doctor() {
   say "DNS"
   find_ip
   (SKIP_DNS="" check_dns "$(saved DOMAIN)") && ok "$(saved DOMAIN) points here ($PUBLIC_IP)"
+  say "Recovery code"
+  local code
+  if ! setup_is_done; then warn "None yet: the installation is not finished, or the API does not answer (kelasora setup)."
+  elif ! code=$(recovery_code); then :
+  elif is_recovery_code_kept "$code"; then ok "The one you kept still rebuilds this platform"
+  else warn "It was not kept yet, or it changed since (backup bucket, domain, panel path). See the new one: sudo kelasora recovery-code"; fi
   say "Health"
   cmd_check || true
 }
@@ -1190,6 +1397,7 @@ usage() {
 kelasora $KELASORA_VERSION: the platform and its live servers, on this server.
 
   install              installs the platform (kelasora install --help)
+  setup                the link to finish an installation in the browser, then the recovery code
   update [VERSION]     backup, the new version, its migrations; goes back by itself if it does not start
   versions             the versions there are, and which one runs
   rollback [VERSION]   back to the version before the last update (--restore-backup: also its data)
@@ -1205,7 +1413,7 @@ kelasora $KELASORA_VERSION: the platform and its live servers, on this server.
   sms < sms.json       another SMS service, when the one in use stopped working
   config ...           show | domain NEW | panel-path NEW | tls auto|internal|own
   recovery-code        the code that rebuilds this platform elsewhere
-  uninstall [--purge]  stops the platform (--purge: deletes its data on this server)
+  uninstall [--purge]  stops the platform (--purge: takes everything of it off this server, after a last backup)
   liveserver ...       install | code | status | logs | restart | remove
   self-update          the newest kelasora
   version              the version of kelasora and of the platform
@@ -1217,6 +1425,7 @@ main() {
   shift || true
   case $command in
     install) cmd_install "$@" ;;
+    setup) cmd_setup ;;
     update) cmd_update "$@" ;;
     versions) cmd_versions ;;
     rollback) cmd_rollback "$@" ;;
