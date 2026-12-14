@@ -23,7 +23,7 @@ Install · update · roll back · back up · restore · live servers · daily ch
 Kelasora is a learning platform for schools and institutes: a website, a management panel, video lessons and live
 classes, all at one address. It ships as two private container images. This repository holds only the public part:
 the `kelasora` command that puts those images on a server and keeps them running. It holds no key and names no
-customer; the download key comes with the license.
+customer: everything else comes from the license code.
 
 ## Contents
 
@@ -43,7 +43,7 @@ customer; the download key comes with the license.
 | Server | Ubuntu 22.04 / 24.04 or Debian 12+, 4 cores, 8 GB RAM, 40 GB disk, a public IPv4 |
 | Domain | an `A` record such as `example.com` pointing at the server |
 | Ports | `80/tcp`, `443/tcp`, `443/udp` open in your provider's firewall |
-| License | a license code and a download key (`name:token`), both given by Kelasora with the license |
+| License | the license code (`LIC.…`) Kelasora gives you; nothing else |
 
 **Run**
 
@@ -52,7 +52,8 @@ curl -fsSL https://raw.githubusercontent.com/Kelasora/kelasora-cli/main/get.sh |
 sudo kelasora install
 ```
 
-`kelasora install` asks for the domain, the panel's path and the download key, then:
+`kelasora install` asks only for the **license code**. Kelasora answers whether it may be installed on this server,
+and with the domain it is for and the key the images are downloaded with. Then it:
 
 1. checks DNS and the ports,
 2. prepares the server (Docker, clock, swap, log limits),
@@ -60,8 +61,8 @@ sudo kelasora install
 4. starts everything behind Caddy with a Let's Encrypt certificate,
 5. shows a **recovery code** and waits until you confirm you kept it.
 
-Open the panel (`https://example.com/panel`) and finish the installer there: license, first admin, SMS service, the four storage buckets, live
-servers and the look. Then run `sudo kelasora recovery-code` once more; the full code also holds the backup bucket.
+Open the panel (`https://example.com/panel`) and finish the installer there: the same license code, first admin,
+SMS service, the four storage buckets, live servers and the look. Then run `sudo kelasora recovery-code` once more; the full code also holds the backup bucket.
 
 **Everything lives at one address**
 
@@ -76,9 +77,10 @@ servers and the look. Then run `sudo kelasora recovery-code` once more; the full
 <summary><b>Install options</b></summary>
 
 ```text
---domain NAME        the one address of the platform (its DNS must point here)
+--license CODE       the license code (asked for when left out)
+--domain NAME        an address under the license's own, e.g. school.example.com (default: the license's)
 --panel-path PATH    where the panel opens (default: panel)
---key NAME:KEY       the download key that came with the license
+--hub URL            Kelasora Hub (default https://kelasora.ir)
 --version V          a version other than the newest
 --database URL       a database of your own (postgres://…); by default one runs on this server
 --tls MODE           auto (Let's Encrypt) | internal (a test server) | own (/opt/kelasora/certs)
@@ -93,6 +95,9 @@ servers and the look. Then run `sudo kelasora recovery-code` once more; the full
 **Later:** `sudo kelasora update` brings a new version, `sudo kelasora status` shows what runs, `sudo kelasora doctor`
 checks everything. The license is checked with Kelasora on install and every few minutes after; if it ends, the
 system shows only that, under its own name and logo, until it is renewed.
+
+**One server per license.** The first server a code is installed on is approved by itself. On another server the
+install stops until Kelasora approves it; a system moved to a new server keeps running for 7 days while it waits.
 
 ## Everyday commands
 
@@ -143,7 +148,7 @@ The panel's **About** page shows the running version, and a newer one once the d
   The last 14 days and one backup a month for a year are kept.
 - `kelasora restore NAME` checks the checksum and restores in one transaction: a restore that stops halfway changes
   nothing.
-- **A lost server:** on a new one, the recovery code and the download key are all it takes.
+- **A lost server:** on a new one, the recovery code and the license code are all it takes (Kelasora approves the new server).
 
   ```bash
   curl -fsSL https://raw.githubusercontent.com/Kelasora/kelasora-cli/main/get.sh | sudo bash
