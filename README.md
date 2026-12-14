@@ -41,7 +41,7 @@ customer: everything else comes from the license code.
 | | |
 |---|---|
 | Server | Ubuntu 22.04 / 24.04 or Debian 12+, 4 cores, 8 GB RAM, 40 GB disk, a public IPv4 |
-| Domain | an `A` record such as `example.com` pointing at the server |
+| Domain | the license's domain, with an `A` record pointing at the server |
 | Ports | `80/tcp`, `443/tcp`, `443/udp` open in your provider's firewall |
 | License | the license code (`LIC.…`) Kelasora gives you; nothing else |
 
@@ -52,8 +52,9 @@ curl -fsSL https://raw.githubusercontent.com/Kelasora/kelasora-cli/main/get.sh |
 sudo kelasora install
 ```
 
-`kelasora install` asks only for the **license code**. Kelasora answers whether it may be installed on this server,
-and with the domain it is for and the key the images are downloaded with. Then it:
+`kelasora install` asks only for the **license code**. Kelasora (`kelasora.ir`) answers whether it may be installed on
+this server, and with the domain it is for (the platform's address) and the key the images are downloaded with.
+Then it:
 
 1. checks DNS and the ports,
 2. prepares the server (Docker, clock, swap, log limits),
@@ -78,9 +79,7 @@ SMS service, the four storage buckets, live servers and the look. Then run `sudo
 
 ```text
 --license CODE       the license code (asked for when left out)
---domain NAME        an address under the license's own, e.g. school.example.com (default: the license's)
 --panel-path PATH    where the panel opens (default: panel)
---hub URL            Kelasora Hub (default https://kelasora.ir)
 --version V          a version other than the newest
 --database URL       a database of your own (postgres://…); by default one runs on this server
 --tls MODE           auto (Let's Encrypt) | internal (a test server) | own (/opt/kelasora/certs)

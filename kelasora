@@ -16,8 +16,8 @@ COMMAND=/usr/local/bin/kelasora
 DIR=/opt/kelasora
 LIVE_DIR=/opt/kelasora-live
 REGISTRY_DEFAULT=ghcr.io/kelasora
-# Kelasora Hub: it takes the license code and gives what a server needs to download the platform.
-HUB_DEFAULT=https://kelasora.ir
+# Kelasora Hub: it takes the license code and gives what a server needs to download the platform. One address, always.
+HUB=https://kelasora.ir
 MIRROR_DEFAULT=ghcr.io/kelasora/mirror
 # Taken by the platform itself: the panel cannot live there.
 RESERVED_PATHS=" api s _next brand-icon "
@@ -206,9 +206,9 @@ registry_login() {
 # if so, the domain it is for and the key the images are downloaded with. Prints the hub's answer (JSON); exits 1 with
 # the hub's refusal (JSON) when it says no, and 2 when it cannot be reached.
 hub_download() {
-  local code=$1 hub=$2 version=${3:-} answer http
+  local code=$1 version=${2:-} answer http
   answer=$(curl -sS --max-time 30 -w '\n%{http_code}' -H 'content-type: application/json' \
-    -d "{\"code\":\"$code\"${version:+,\"version\":\"$version\"}}" "$hub/api/licenses/download" 2>/dev/null) || return 2
+    -d "{\"code\":\"$code\"${version:+,\"version\":\"$version\"}}" "$HUB/api/licenses/download" 2>/dev/null) || return 2
   http=${answer##*$'\n'}
   answer=${answer%$'\n'*}
   printf '%s' "$answer"
@@ -219,7 +219,7 @@ hub_download() {
 
 # Asks for the license code until the hub takes it. Sets LICENSE (the code) and DOWNLOAD (the hub's answer).
 ask_license() {
-  local code=$1 hub=$2 answer rc try
+  local code=$1 answer rc try
   for try in 1 2 3; do
     [[ -n $code ]] || code=$(ask "License code (LIC.…, from Kelasora)" --license)
     code=$(tr -d '[:space:]' <<<"$code")
@@ -227,12 +227,12 @@ ask_license() {
       warn "A license code starts with LIC. and is one long line; copy it whole."
     else
       rc=0
-      answer=$(hub_download "$code" "$hub") || rc=$?
+      answer=$(hub_download "$code") || rc=$?
       if ((rc == 0)); then
         LICENSE=$code DOWNLOAD=$answer
         return
       fi
-      ((rc == 1)) || fail "$hub cannot be reached from this server. Check its internet, then run this again."
+      ((rc == 1)) || fail "$HUB cannot be reached from this server. Check its internet, then run this again."
       warn "$(json_field message "$answer")"
       # Only a mistyped code is worth typing again; anything else waits for Kelasora.
       [[ $(json_field code "$answer") == LICENSE_INVALID ]] || fail "The license was not accepted (above)."
@@ -246,10 +246,9 @@ ask_license() {
 # On every update: the hub may have changed the download key, and a license no longer in force downloads nothing new.
 # When the hub cannot be reached, the key kept on this server is used.
 refresh_download_key() {
-  local code hub answer rc=0 key registry
+  local code answer rc=0 key registry
   code=$(cat "$DIR/.license" 2>/dev/null) || return 0
-  hub=$(saved LICENSE_HUB_URL)
-  answer=$(hub_download "$code" "${hub:-$HUB_DEFAULT}" "$(saved VERSION)") || rc=$?
+  answer=$(hub_download "$code" "$(saved VERSION)") || rc=$?
   if ((rc == 2)); then
     warn "Kelasora could not be reached; the download key kept here is used."
     return 0
@@ -387,9 +386,7 @@ install_usage() {
   cat <<TEXT
 kelasora install [options]
   --license CODE       the license code from Kelasora (LIC.…); asked for when left out
-  --domain NAME        another address than the license's own (one under it, e.g. school.example.com)
   --panel-path PATH    where the panel opens (default: panel → https://DOMAIN/panel)
-  --hub URL            Kelasora Hub (default $HUB_DEFAULT)
   --version V          a version other than the newest
   --database URL       a database of your own (postgres://…); by default one runs on this server
   --tls MODE           auto (Let's Encrypt, default) | internal (a test server) | own (fullchain.pem and privkey.pem in /opt/kelasora/certs)
@@ -401,13 +398,11 @@ TEXT
 }
 
 cmd_install() {
-  local domain="" panel_path="" license="" hub=$HUB_DEFAULT version="" database="" tls_mode="" restore="" code=""
+  local domain="" panel_path="" license="" version="" database="" tls_mode="" restore="" code=""
   while (($#)); do
     case $1 in
-      --domain) domain=${2:?}; shift 2 ;;
       --panel-path) panel_path=${2:?}; shift 2 ;;
       --license) license=${2:?}; shift 2 ;;
-      --hub) hub=${2%/}; shift 2 ;;
       --version) version=${2#v}; shift 2 ;;
       --database) database=${2:?}; shift 2 ;;
       --tls) tls_mode=${2:?}; shift 2 ;;
@@ -426,24 +421,20 @@ cmd_install() {
   if [[ -n $restore ]]; then
     code=$(ask "Recovery code (KELASORA1.…)" "--restore needs the recovery code")
     recovered=$(read_recovery_code "$code")
-    domain=${domain:-$(json_field domain "$recovered")}
     panel_path=${panel_path:-$(json_field panelPath "$recovered")}
   fi
 
   # The license first: nothing is installed for a code Kelasora does not accept on this server.
-  ask_license "$license" "$hub"
-  local name licensed registry key
+  # The platform's address is the license's domain: nothing else to type.
+  ask_license "$license"
+  local name registry key
   name=$(json_field name "$DOWNLOAD")
-  licensed=$(json_field domain "$DOWNLOAD")
+  domain=$(json_field domain "$DOWNLOAD")
   registry=$(json_field registry "$DOWNLOAD")
   key=$(json_field key "$DOWNLOAD")
   [[ -n $key && -n $registry ]] || fail "Kelasora's answer was not complete; try again in a minute."
-  [[ -n $domain ]] || domain=$licensed
-  [[ -n $domain ]] || domain=$(ask "This license works on any domain. The address of the platform (e.g. example.com)" --domain)
+  [[ -n $domain ]] || fail "This license names no domain. Ask Kelasora for a license with the platform's domain."
   domain=$(clean_domain "$domain")
-  if [[ -n $licensed && $domain != "$licensed" && $domain != *".$licensed" ]]; then
-    fail "This license is for $licensed (and the addresses under it), not $domain."
-  fi
   ok "License of $name, for https://$domain"
   panel_path=$(clean_panel_path "${panel_path:-panel}")
   tls_mode=${tls_mode:-auto}
@@ -465,7 +456,6 @@ cmd_install() {
   umask 022
   keep REGISTRY "$registry"
   keep MIRROR "$MIRROR_DEFAULT"
-  keep LICENSE_HUB_URL "$hub"
   registry_login "$key" "$registry"
   # Kept for updates, which ask the hub again; the installer in the panel asks for the same code.
   (umask 077 && printf '%s\n' "$LICENSE" >"$DIR/.license")
