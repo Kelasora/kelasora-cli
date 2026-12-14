@@ -219,8 +219,8 @@ hub_download() {
 
 # Asks for the license code until the hub takes it. Sets LICENSE (the code) and DOWNLOAD (the hub's answer).
 ask_license() {
-  local code=$1 answer rc try
-  for try in 1 2 3; do
+  local code=$1 answer rc
+  for _ in 1 2 3; do
     [[ -n $code ]] || code=$(ask "License code (LIC.…, from Kelasora)" --license)
     code=$(tr -d '[:space:]' <<<"$code")
     if [[ ! $code =~ ^LIC\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]]; then
@@ -343,7 +343,8 @@ record() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$DIR/state/history"; }
 # the database, and the backup bucket. Only a whole one is ever shown, so it fails until the installer in the panel is done.
 recovery_code() {
   local place
-  place=$(in_api dist/cli/server.js backup-place 2>/dev/null) && [[ $place == "{"* ]] ||
+  place=$(in_api dist/cli/server.js backup-place 2>/dev/null) || place=""
+  [[ $place == "{"* ]] ||
     fail "The backup bucket could not be read, and a recovery code without it would rebuild nothing. See: kelasora logs api"
   printf '{"domain":"%s","panelPath":"%s","license":"%s","authSecret":"%s","jwtKey":"%s","backup":%s}' \
     "$(saved DOMAIN)" "$(saved PANEL_PATH)" "$(cat "$DIR/.license" 2>/dev/null || true)" \
