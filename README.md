@@ -59,11 +59,11 @@ Then it:
 
 1. checks DNS and the ports,
 2. prepares the server (Docker, clock, swap, log limits),
-3. creates the secrets and a database on this server,
+3. creates the secrets and starts the database only if explicitly requested,
 4. starts everything behind Caddy with a Let's Encrypt certificate,
 5. prints a **setup link** and waits.
 
-Open the link in your browser and finish there: first admin, SMS service, the four storage buckets, live servers and
+Open the link in your browser and finish there: database, first admin, SMS service, the four storage buckets, live servers and
 the look. The link stands for the license code, so nothing is typed twice; it stops working once you are done.
 
 Back in the terminal, the **recovery code** appears, once and whole. Keep it outside the server. If the terminal was
@@ -85,9 +85,10 @@ closed in the meantime, `sudo kelasora setup` shows the link again and goes on f
 --license CODE       the license code (asked for when left out)
 --panel-path PATH    where the panel opens (default: panel)
 --version V          a version other than the newest
---database URL       a database of your own (postgres://…); by default one runs on this server
+--database URL       connect now to a separate database (postgres://…)
+--local-database     explicitly create PostgreSQL on this server
 --tls MODE           auto (Let's Encrypt) | internal (a test server) | own (/opt/kelasora/certs)
---restore            a new server from the recovery code and the backup bucket
+--restore            restore into --local-database or --database URL
 --skip-dns-check     go on although the domain does not point here (behind a CDN)
 --ip ADDRESS         public IPv4 of this server (found by itself otherwise)
 --yes                ask nothing that has an answer already
@@ -157,11 +158,11 @@ The panel's **About** page shows the running version, and a newer one once the d
 
   ```bash
   curl -fsSL https://raw.githubusercontent.com/Kelasora/kelasora-cli/main/get.sh | sudo bash
-  sudo kelasora install --restore
+  sudo kelasora install --restore --local-database
   ```
 
 - **A monthly restore test** without touching the real server:
-  `kelasora install --restore --tls internal --skip-dns-check` on a spare one, then `kelasora uninstall --purge`.
+  `kelasora install --restore --local-database --tls internal --skip-dns-check` on a spare one, then `kelasora uninstall --purge`.
 
 Every morning at 08:17 `kelasora check` looks at the disk, the services, the age of the last backup, the
 certificate and the clock, and texts the system admin when something needs a hand.
@@ -224,3 +225,11 @@ platform's Caddy serves its address. Only `7881/tcp` and `7882/udp` are opened i
   Docker Hub is not reachable everywhere. A live server takes another one with `--mirror`.
 - The recovery code and the connection code carry the platform's keys. Keep them somewhere safe and give them to no
   one.
+
+### Choosing services during setup
+
+With no database option, choose an existing PostgreSQL server or request a local one in the browser.
+LiveKit is optional. For local LiveKit, point a separate domain at this host and open TCP 7881 and UDP 7882.
+Use matching platform and CLI builds with the setup host helper. The CLI starts a temporary systemd unit
+for up to two hours. Run `sudo kelasora setup` to resume, or `sudo kelasora setup-host` in another
+terminal without systemd. See `journalctl -u kelasora-setup-host` for progress. Docker remains on the host.

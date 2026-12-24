@@ -9,7 +9,7 @@
 # update brings the ones that fit it. Everything this command was told is in /opt/kelasora/.env.
 set -euo pipefail
 
-KELASORA_VERSION=1.1.0
+KELASORA_VERSION=1.2.0
 SOURCE=https://raw.githubusercontent.com/Kelasora/kelasora-cli/main
 COMMAND=/usr/local/bin/kelasora
 
@@ -378,7 +378,7 @@ show_recovery_code() {
   fi
   echo
   echo "Recovery code: keep it OUTSIDE this server (a password manager, a printed sheet in a safe)."
-  echo "If this server is ever lost, 'kelasora install --restore' asks for this one code and brings everything back."
+  echo "If this server is ever lost, 'kelasora install --restore --local-database' asks for this one code and brings everything back."
   echo "It holds the keys of the system: whoever has it can read the backups."
   echo
   echo "$code"
@@ -406,7 +406,74 @@ setup_link() {
   printf '%s' "$url"
 }
 
-# The second half of an installation: the link, then a wait until the browser is done, then the recovery code, whole.
+# A short-lived host worker. The API never mounts the Docker socket or passes a shell command.
+host_step() { compose exec -T api node dist/cli/setupHost.js "$1"; }
+
+start_setup_host() {
+  compose exec -T api test -f dist/cli/setupHost.js || return 0
+  if ! systemctl is-active --quiet kelasora-setup-host.service; then
+    systemd-run --quiet --collect --unit=kelasora-setup-host "$COMMAND" setup-host ||
+      warn "To enable one-click installation run sudo kelasora setup-host in another terminal."
+  fi
+}
+
+live_progress() {
+  say "$2"
+  if [[ -n ${FROM_SETUP:-} ]]; then host_step "$1"; fi
+}
+
+provision_service() {
+  local kind=$1 domain=$2 password
+  host_step checking
+  case $kind in
+    database)
+      [[ -z $(saved DATABASE_URL) ]] || fail "A database is configured already."
+      password=$(saved POSTGRES_PASSWORD)
+      if [[ -z $password ]]; then
+        ! has_old_data || fail "Existing database volume, refusing to replace it."
+        password=$(random_hex 24)
+        keep POSTGRES_PASSWORD "$password"
+      fi
+      keep COMPOSE_PROFILES local-db
+      host_step pulling
+      compose pull postgres
+      host_step starting
+      compose up -d --wait --wait-timeout 120 postgres
+      host_step connecting
+      printf '%s' "$password" | host_step database
+      ;;
+    live)
+      [[ $domain =~ ^([a-z0-9][a-z0-9-]*\.)+[a-z][a-z0-9-]*$ && $domain != "$(saved DOMAIN)" ]] || fail "Invalid live domain."
+      [[ ! -f $LIVE_DIR/.env || $(live_saved DOMAIN) == "$domain" ]] || fail "A different live server is already installed."
+      FROM_SETUP=1 liveserver_install --domain "$domain" --again
+      host_step connecting
+      host_step live <"$LIVE_DIR/code"
+      ;;
+    *) fail "Unknown setup request." ;;
+  esac
+}
+
+setup_host() {
+  need_root
+  need_installed
+  exec 9>"$DIR/.setup-lock"
+  flock -n 9 || return 0
+  local job kind domain
+  # Stop when setup finishes or after two hours. 'kelasora setup' starts it again.
+  local until_time=$((SECONDS + 7200))
+  while ((SECONDS < until_time)) && [[ -n $(saved SETUP_KEY) ]]; do
+    if job=$(host_step poll); then
+      [[ $job != finished ]] || break
+      if [[ -n $job ]]; then
+        read -r kind domain <<<"$job"
+        # Run separately so errexit applies even though failures are reported back to the panel.
+        "$COMMAND" setup-service "$kind" "$domain" || host_step failed
+      fi
+    fi
+    sleep 3
+  done
+}
+
 finish_in_browser() {
   if setup_is_done; then
     ok "The installation is finished: https://$(saved DOMAIN)/$(saved PANEL_PATH)"
@@ -419,7 +486,8 @@ finish_in_browser() {
       healthy "$(saved VERSION)" || fail "The platform does not answer. See: kelasora logs api"
     fi
     echo
-    echo "Now open this link in your browser and finish there (first admin, SMS service, the four buckets, name and look):"
+    start_setup_host
+    echo "Now open this link in your browser and finish there (database, first admin, SMS service, the four buckets, name and look):"
     echo
     echo "  $(setup_link)"
     echo
@@ -464,7 +532,8 @@ kelasora install [options]
   --license CODE       the license code from Kelasora (LIC.…); asked for when left out
   --panel-path PATH    where the panel opens (default: panel → https://DOMAIN/panel)
   --version V          a version other than the newest
-  --database URL       a database of your own (postgres://…); by default one runs on this server
+  --database URL       use this URL now, otherwise choose a database in the panel
+  --local-database     explicitly create PostgreSQL on this server
   --tls MODE           auto (Let's Encrypt, default) | internal (a test server) | own (fullchain.pem and privkey.pem in /opt/kelasora/certs)
   --restore            a new server from the recovery code and the backup bucket
   --skip-dns-check     go on although the domain does not point here (behind a CDN)
@@ -474,12 +543,13 @@ TEXT
 }
 
 cmd_install() {
-  local domain="" panel_path="" license="" version="" database="" tls_mode="" restore="" code=""
+  local domain="" panel_path="" license="" version="" database="" local_db="" tls_mode="" restore="" code=""
   while (($#)); do
     case $1 in
       --panel-path) panel_path=${2:?}; shift 2 ;;
       --license) license=${2:?}; shift 2 ;;
       --version) version=${2#v}; shift 2 ;;
+      --local-database) local_db=1; shift ;;
       --database) database=${2:?}; shift 2 ;;
       --tls) tls_mode=${2:?}; shift 2 ;;
       --ip) PUBLIC_IP=${2:?}; shift 2 ;;
@@ -493,6 +563,8 @@ cmd_install() {
   check_machine
   ! is_installed || fail "The platform is already installed here (kelasora status). To finish an installation: kelasora setup. To start over: kelasora uninstall --purge."
 
+  [[ -z $database || -z $local_db ]] || fail "Choose either --database or --local-database."
+  [[ -z $restore || -n $database || -n $local_db ]] || fail "Restore needs --database URL or --local-database."
   local recovered=""
   if [[ -n $restore ]]; then
     code=$(ask "Recovery code (KELASORA1.…)" "--restore needs the recovery code")
@@ -502,7 +574,7 @@ cmd_install() {
     license=${license:-$(json_field license "$recovered")}
   else
     # A new database cannot take over the files of an old one: its password is another.
-    [[ -n $database ]] || ! has_old_data ||
+    [[ -z $local_db ]] || ! has_old_data ||
       fail "The database of an earlier installation is still on this server. Remove it first with: sudo kelasora uninstall --purge"
   fi
 
@@ -570,7 +642,7 @@ cmd_install() {
   fi
   if [[ -n $database ]]; then
     keep DATABASE_URL "$database"
-  else
+  elif [[ -n $local_db ]]; then
     local password
     password=$(random_hex 24)
     keep COMPOSE_PROFILES local-db
@@ -583,9 +655,9 @@ cmd_install() {
   keep VERSION "$version"
   [[ $tls_mode != own || -f $DIR/certs/fullchain.pem ]] || fail "Put fullchain.pem and privkey.pem into $DIR/certs, then run: sudo kelasora restart"
 
-  say "Starting the database"
+  say "Starting the selected services"
   local first=(redis)
-  [[ -n $database ]] || first+=(postgres)
+  [[ -z $local_db ]] || first+=(postgres)
   compose up -d --wait --quiet-pull "${first[@]}"
   if [[ -n $recovered ]]; then
     local place
@@ -821,7 +893,7 @@ cmd_admin() {
 cmd_sms() {
   need_root
   need_installed
-  [[ ! -t 0 ]] || fail 'Usage: kelasora sms < sms.json   ({"provider":"kavenegar","apiKey":"…","template":"…"})'
+  [[ ! -t 0 ]] || fail 'Usage: kelasora sms < sms.json   ({"provider":"kavenegar","apiKey":"…","sender":"…"})'
   in_api dist/cli/setSms.js
 }
 
@@ -1129,6 +1201,7 @@ TEXT
 live_saved() { saved_in "$LIVE_DIR" "$1"; }
 
 liveserver_install() {
+  live_progress checking "1/5 Checking the domain, ports and server"
   local again="" domain platform capacity mirror
   domain=$(live_saved DOMAIN) platform=$(live_saved PLATFORM) capacity=$(live_saved CAPACITY) mirror=$(live_saved REGISTRY)
   PUBLIC_IP=${PUBLIC_IP:-$(live_saved NODE_IP)}
@@ -1212,10 +1285,11 @@ ENV
   sysctl -q -p /etc/sysctl.d/90-kelasora-live.conf >/dev/null 2>&1 || true
   (($(sysctl -n net.core.rmem_max 2>/dev/null || echo 0) >= 5000000)) || warn "The UDP buffer of the system could not be made larger (net.core.rmem_max)."
 
-  say "Downloading the images (about 2 GB the first time)"
+  live_progress pulling "2/5 Downloading images (about 2 GB the first time)"
   local quiet=()
   [[ -t 2 ]] || quiet=(--quiet)
   live_compose pull "${quiet[@]}" || live_compose pull "${quiet[@]}" || fail "The images could not be downloaded from $mirror. Give another registry with --mirror."
+  live_progress starting "3/5 Starting LiveKit and the recorder"
   live_compose up -d --remove-orphans --quiet-pull
   if [[ $beside == 1 ]]; then
     # {$TLS} is for Caddy, which reads it from its own environment.
@@ -1225,10 +1299,11 @@ ENV
   else
     rm -f "$DIR/sites/live.caddy" 2>/dev/null || true
   fi
+  live_progress testing "4/5 Checking TLS and media server"
   live_check "$domain" "$platform" "$beside"
 
   [[ -z $again ]] || { ok "The live server at $domain is updated."; return; }
-  ok "The live server is ready."
+  ok "5/5 The live server is ready."
   echo
   local ports="7881/tcp, 7882/udp"
   [[ $beside == 1 ]] || ports="80/tcp, 443/tcp, $ports"
@@ -1355,6 +1430,7 @@ live_check() {
   say "Waiting for $domain"
   for ((i = 0; i < 60; i++)); do
     if curl -fsS ${LIVE_SERVER_TLS:+--insecure} --max-time 5 --resolve "$domain:443:127.0.0.1" "https://$domain/" >/dev/null 2>&1; then break; fi
+    echo "  HTTPS check $((i+1))/60"
     sleep 2
   done
   if ((i == 60)); then
@@ -1427,6 +1503,8 @@ main() {
   case $command in
     install) cmd_install "$@" ;;
     setup) cmd_setup ;;
+    setup-host) setup_host ;;
+    setup-service) need_root; need_installed; provision_service "$@" ;;
     update) cmd_update "$@" ;;
     versions) cmd_versions ;;
     rollback) cmd_rollback "$@" ;;
