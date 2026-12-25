@@ -1152,9 +1152,14 @@ cmd_watch() {
 cmd_verify_backup() (
   need_root
   need_installed
-  local image container i
-  image="${MIRROR:-ghcr.io/kelasora/mirror}/library/postgres:17-alpine"
-  container=$(docker run --network none -d --rm -e POSTGRES_HOST_AUTH_METHOD=trust "$image")
+  local image container i mirror
+  mirror=$(saved MIRROR)
+  image="${mirror:-$MIRROR_DEFAULT}/library/postgres:17-alpine"
+  if ! container=$(docker run --network none -d --rm -e POSTGRES_HOST_AUTH_METHOD=trust "$image"); then
+    record "monthly restore failed to start"
+    in_api dist/cli/server.js tell-admins "محیط آزمون بازیابی پشتیبان اجرا نشد" >/dev/null || true
+    return 1
+  fi
   trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
   for ((i=0;i<60;i++)); do
     docker exec "$container" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break

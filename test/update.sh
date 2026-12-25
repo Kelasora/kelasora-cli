@@ -9,9 +9,13 @@ DIR=/opt/kelasora
 [[ $(uname -s) == Linux && $EUID == 0 ]] || { echo "Run it as root on Linux, in a container." >&2; exit 1; }
 [[ ! -e $DIR ]] || { echo "$DIR is there already: this is a real server, or an earlier run." >&2; exit 1; }
 
+# On an existing installation the CLI refreshes the managed cron file.
+if [[ -e /etc/cron.d/kelasora ]]; then echo "An existing timer was found. Use a fresh container." >&2; exit 1; fi
+mkdir -p /etc/cron.d
+touch /etc/cron.d/kelasora
 BIN=$(mktemp -d)
 CALLS=$BIN/calls
-trap 'rm -rf "$BIN" "$DIR"' EXIT
+trap 'rm -rf "$BIN" "$DIR" /etc/cron.d/kelasora' EXIT
 
 # BACKUP and MIGRATE: the code they end with. BROKEN: a version whose API never answers.
 cat >"$BIN/docker" <<'FAKE'
@@ -51,6 +55,9 @@ update "Everything works" BACKUP=0
 check "ends with 0" $code 0
 check "runs the new version" "$(value VERSION) $(value PREVIOUS_VERSION) $(value LAST_BACKUP)" "1.1.0 1.0.0 database/one.dump"
 check "is open again" "$away" no
+
+check "refreshes service checks" "$(grep -c 'watch.lock' /etc/cron.d/kelasora)" 1
+check "schedules isolated restore" "$(grep -c 'verify-backup' /etc/cron.d/kelasora)" 1
 
 update "The migration fails" MIGRATE=1
 check "ends with an error" $code 1
