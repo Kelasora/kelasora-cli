@@ -109,7 +109,7 @@ install stops until Kelasora approves it; a system moved to a new server keeps r
 |---|---|
 | `kelasora setup` | the link to finish an installation in the browser, then the recovery code |
 | `kelasora status` | what runs, and where |
-| `kelasora update [VERSION]` | shows the release notes, backs up, updates; goes back by itself if the tables or the new version fail (`--no-backup` when the backup bucket is out of reach) |
+| `kelasora update [VERSION]` | shows the release notes, backs up, updates; reverts compatible updates on failure (`--no-backup` when the backup bucket is out of reach) |
 | `kelasora versions` | the versions there are, and which one runs |
 | `kelasora rollback [VERSION]` | back to an earlier version (`--restore-backup` also brings its data back) |
 | `kelasora logs [SERVICE]` | logs of `api`, `worker`, `app`, `caddy`, `postgres` or `redis` |
@@ -138,15 +138,17 @@ kelasora update
   ├─ back up the database                       (after you confirm; when it fails, nothing is updated)
   ├─ show a maintenance page
   ├─ migrate the tables, start the new version
-  └─ tables not migrated, or not healthy? the previous version comes back, with all its data
+  └─ check health and return to the previous version only if it can read the data
 ```
 
 An update that did not work ends with a code other than 0, so a script that runs it knows.
 
-Every version is built so that the one before it still works on its tables: columns and tables are added first and
-dropped only one version later. That is why `kelasora rollback` loses nothing. When the data itself is the problem,
-`kelasora rollback --restore-backup` also restores the backup taken right before the update; it asks you to type
-the domain first, since anything written after that backup is lost.
+Run `sudo kelasora self-update` before upgrading to platform 1.0.6 or later. CLI 1.2.1 checks
+whether the previous version can read sealed identity fields. Keep a verified backup and the recovery code.
+If the new API fails after sealing, maintenance stays on. Check `kelasora logs`, correct the cause,
+then run `kelasora update VERSION` for the same version to repeat the health check.
+An older reader requires `kelasora rollback --restore-backup` with its matching pre-upgrade backup.
+Restoring loses every change made after the backup. Without that backup, repair the newer release in place.
 
 The panel's **About** page shows the running version, and a newer one once the daily check has seen it.
 
@@ -164,8 +166,14 @@ The panel's **About** page shows the running version, and a newer one once the d
   sudo kelasora install --restore --local-database
   ```
 
-- **A monthly restore test** without touching the real server:
-  `kelasora install --restore --local-database --tls internal --skip-dns-check` on a spare one, then `kelasora uninstall --purge`.
+- On platform 1.0.6 or later, `kelasora verify-backup` checks the latest database dump and restores it
+  into an isolated, temporary PostgreSQL container. Cron runs this at 03:23 on the first of each month.
+  Check the result in the installation history and /var/log/kelasora.log.
+- File snapshots run daily. The backup bucket must be private and separate from the source buckets.
+  The monthly database drill does not restore file objects.
+- `kelasora watch` checks services every five minutes and throttles SMS alerts to one per hour.
+  Updating the platform with this CLI refreshes the existing cron file. For an installation already
+  running 1.0.6, `kelasora restart` also refreshes it and restarts services.
 
 Every morning at 08:17 `kelasora check` looks at the disk, the services, the age of the last backup, the
 certificate and the clock, and texts the system admin when something needs a hand.

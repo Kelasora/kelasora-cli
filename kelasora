@@ -9,7 +9,7 @@
 # update brings the ones that fit it. Everything this command was told is in /opt/kelasora/.env.
 set -euo pipefail
 
-KELASORA_VERSION=1.2.0
+KELASORA_VERSION=1.2.1
 SOURCE=https://raw.githubusercontent.com/Kelasora/kelasora-cli/main
 COMMAND=/usr/local/bin/kelasora
 
@@ -319,7 +319,7 @@ healthy() {
   local v=$1 i answer
   for ((i = 0; i < 90; i++)); do
     answer=$(compose exec -T api wget -qO- http://127.0.0.1:4000/api/health 2>/dev/null || true)
-    if [[ $answer == *"\"version\":\"$v\""* ]] && compose exec -T app wget -qO /dev/null http://127.0.0.1:3010/ 2>/dev/null; then
+    if [[ $answer == *"\"version\":\"$v\""* && $answer != *'"status":"degraded"'* ]] && compose exec -T app wget -qO /dev/null http://127.0.0.1:3010/ 2>/dev/null; then
       return 0
     fi
     sleep 2
@@ -329,12 +329,16 @@ healthy() {
 
 # Asked inside an "if", where bash goes on after a command that failed: so each step says itself that it ends there.
 # A new API on tables that were not brought up to it would answer, look healthy, and break on every page.
-start_version() {
+migrate_version() {
   local v=$1
   keep VERSION "$v" || return 1
   use_deploy "$v" || return 1
   in_api dist/cli/migrate.js || { warn "The tables could not be brought up to version $v (the reason is above)."; return 1; }
-  compose up -d --remove-orphans --quiet-pull
+}
+
+# Releases before 1.0.6 cannot read sealed identity fields.
+needs_old_data() {
+  [[ $1 =~ ^1\.0\.[0-5]$ && ! $2 =~ ^1\.0\.[0-5]$ ]]
 }
 
 record() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$DIR/state/history"; }
@@ -715,12 +719,23 @@ cmd_update() {
   done
   need_root
   need_installed
-  local current previous
-  current=$(saved VERSION) previous=$(saved PREVIOUS_VERSION)
+  local current previous previous_backup
+  current=$(saved VERSION) previous=$(saved PREVIOUS_VERSION) previous_backup=$(saved LAST_BACKUP)
   refresh_download_key
   [[ -n $target ]] || target=$(newest_version)
   [[ -n $target ]] || fail "The versions on the registry could not be read (kelasora doctor)."
-  if [[ $target == "$current" ]]; then ok "Version $current is the newest."; return; fi
+  if [[ $target == "$current" ]]; then
+    if [[ -e $DIR/state/maintenance && -f $DIR/state/retry-health ]]; then
+      compose up -d --remove-orphans --quiet-pull
+      healthy "$current" || fail "Version $current is still unhealthy. See kelasora logs."
+      maintenance_off
+      rm -f "$DIR/state/retry-health"
+      install_cli_timer
+      record "recovered $current"
+    fi
+    ok "Version $current is the newest."
+    return
+  fi
   [[ $(printf '%s\n%s\n' "$current" "$target" | sort -V | tail -n 1) == "$target" ]] ||
     fail "$target is older than $current. To go back, use: kelasora rollback $target"
 
@@ -745,10 +760,22 @@ cmd_update() {
     esac
   fi
 
+  local incompatible="" migrated=""
+  if needs_old_data "$current" "$target"; then
+    incompatible=1
+    [[ -n $backup || -n $no_backup ]] || fail "This upgrade seals identity fields. Configure the backup bucket first or use --no-backup only with a separate verified backup."
+  fi
   maintenance_on
+  if [[ -n $incompatible ]] && ! compose stop api worker; then
+    compose up -d || true
+    maintenance_off
+    fail "Could not stop the old services before migration."
+  fi
+  rm -f "$DIR/state/retry-health"
   keep PREVIOUS_VERSION "$current"
   keep LAST_BACKUP "$backup"
-  if start_version "$target" && healthy "$target"; then
+  if migrate_version "$target"; then migrated=1; fi
+  if [[ -n $migrated ]] && compose up -d --remove-orphans --quiet-pull && healthy "$target"; then
     maintenance_off
     record "update $current $target $backup"
     if [[ -f /etc/cron.d/kelasora ]]; then install_cli_timer; fi
@@ -757,10 +784,16 @@ cmd_update() {
     return
   fi
 
+  if [[ -n $migrated && -n $incompatible ]]; then
+    touch "$DIR/state/retry-health"
+    record "maintenance-after-migration $current $target $backup"
+    fail "The migration succeeded but $target is unhealthy. Maintenance stays on. See kelasora logs. Version $current requires rollback --restore-backup, which loses changes since the backup."
+  fi
   warn "Version $target did not work; going back to $current."
   compose logs --tail 30 >&2 || true
   keep VERSION "$current"
   keep PREVIOUS_VERSION "$previous"
+  keep LAST_BACKUP "$previous_backup"
   use_deploy "$current"
   compose up -d --remove-orphans || true
   if healthy "$current"; then
@@ -788,8 +821,13 @@ cmd_rollback() {
   [[ -n $target ]] || fail "There is no version before this one. Name one: kelasora versions"
   [[ $target != "$current" ]] || fail "Version $target is already running."
 
+  [[ $(printf '%s\n%s\n' "$target" "$current" | sort -V | tail -n 1) == "$current" ]] ||
+    fail "Use kelasora update to move forward."
   echo "Going back from $current to $target."
-  echo "Each version keeps the one before it working on its tables, so nothing is lost."
+  if needs_old_data "$target" "$current"; then
+    [[ -n $with_backup && $target == "$(saved PREVIOUS_VERSION)" ]] ||
+      fail "Version $target cannot read sealed identities. Only the immediately preceding version with its matching --restore-backup can be used."
+  fi
   if [[ -n $with_backup ]]; then
     local backup
     backup=$(saved LAST_BACKUP)
@@ -805,7 +843,11 @@ cmd_rollback() {
   maintenance_on
   if [[ -n $with_backup ]]; then
     compose stop api worker
-    in_api dist/cli/server.js restore "$(saved LAST_BACKUP)" || { compose up -d; maintenance_off; fail "The backup could not be restored; nothing was changed."; }
+    if ! in_api dist/cli/server.js restore "$(saved LAST_BACKUP)"; then
+      compose up -d
+      if [[ ! -f $DIR/state/retry-health ]]; then maintenance_off; fi
+      fail "The backup could not be restored; nothing was changed."
+    fi
   fi
   keep VERSION "$target"
   keep PREVIOUS_VERSION "$current"
@@ -813,6 +855,7 @@ cmd_rollback() {
   compose up -d --remove-orphans --quiet-pull
   healthy "$target" || fail "Version $target does not start. Go forward again with: kelasora update $current"
   maintenance_off
+  rm -f "$DIR/state/retry-health"
   record "rollback $current $target${with_backup:+ with-backup}"
   ok "Version $target is running."
 }

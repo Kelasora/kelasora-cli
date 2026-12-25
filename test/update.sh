@@ -38,12 +38,12 @@ check() { if [[ $2 == "$3" ]]; then echo "  ok   $1"; else echo "  FAIL $1: \"$2
 holds() { grep -qF -- "$2" "$BIN/out" || { echo "  FAIL $1: \"$2\" is not said"; cat "$BIN/out"; failed=1; }; }
 value() { sed -n "s/^$1=//p" $DIR/.env; }
 
-# A server on 1.0.0 (0.9.0 before it) is told to go to 1.1.0.
+# A server on 1.0.8 (1.0.7 before it) is told to go to 1.1.0.
 update() {
   echo "$1"; shift
-  rm -rf "$DIR" && mkdir -p "$DIR/state" "$DIR/releases/1.0.0"
-  touch "$DIR/compose.yaml" "$DIR/releases/1.0.0/"{compose.yaml,Caddyfile,maintenance.html}
-  printf 'VERSION=1.0.0\nPREVIOUS_VERSION=0.9.0\nREGISTRY=registry.test/kelasora\n' >"$DIR/.env"
+  rm -rf "$DIR" && mkdir -p "$DIR/state" "$DIR/releases/1.0.8"
+  touch "$DIR/compose.yaml" "$DIR/releases/1.0.8/"{compose.yaml,Caddyfile,maintenance.html}
+  printf 'VERSION=%s\nPREVIOUS_VERSION=1.0.7\nLAST_BACKUP=database/previous.dump\nREGISTRY=registry.test/kelasora\n' "${FROM:-1.0.8}" >"$DIR/.env"
   : >"$CALLS"
   env "$@" bash "$SRC/kelasora" update 1.1.0 --yes ${FLAG:+"$FLAG"} >"$BIN/out" 2>&1
   code=$?
@@ -53,7 +53,7 @@ update() {
 
 update "Everything works" BACKUP=0
 check "ends with 0" $code 0
-check "runs the new version" "$(value VERSION) $(value PREVIOUS_VERSION) $(value LAST_BACKUP)" "1.1.0 1.0.0 database/one.dump"
+check "runs the new version" "$(value VERSION) $(value PREVIOUS_VERSION) $(value LAST_BACKUP)" "1.1.0 1.0.8 database/one.dump"
 check "is open again" "$away" no
 
 check "refreshes service checks" "$(grep -c 'watch.lock' /etc/cron.d/kelasora)" 1
@@ -62,19 +62,20 @@ check "schedules isolated restore" "$(grep -c 'verify-backup' /etc/cron.d/kelaso
 update "The migration fails" MIGRATE=1
 check "ends with an error" $code 1
 check "never starts the new version" "$started" 0
-check "is on the old version, and knows the one before it" "$(value VERSION) $(value PREVIOUS_VERSION)" "1.0.0 0.9.0"
+check "is on the old version, and knows the one before it" "$(value VERSION) $(value PREVIOUS_VERSION)" "1.0.8 1.0.7"
 check "is open again" "$away" no
-check "writes it down" "$(cut -d' ' -f2- $DIR/state/history)" "failed-update 1.0.0 1.1.0 database/one.dump"
+check "writes it down" "$(cut -d' ' -f2- $DIR/state/history)" "failed-update 1.0.8 1.1.0 database/one.dump"
+check "keeps the preceding rollback backup" "$(value LAST_BACKUP)" database/previous.dump
 holds "says why" 'column "x" does not exist'
 
 update "The new version does not answer" BROKEN=1.1.0
 check "ends with an error" $code 1
-check "is on the old version" "$(value VERSION)" 1.0.0
+check "is on the old version" "$(value VERSION)" 1.0.8
 check "is open again" "$away" no
 
 update "The backup fails" BACKUP=1
 check "ends with an error" $code 1
-check "changes nothing" "$(value VERSION) $(grep -c 'migrate.js\| up -d' "$CALLS")" "1.0.0 0"
+check "changes nothing" "$(value VERSION) $(grep -c 'migrate.js\| up -d' "$CALLS")" "1.0.8 0"
 check "was never away" "$away" no
 holds "says how to go on without one" "--no-backup"
 
@@ -87,5 +88,23 @@ update "The backup bucket is not set up yet" BACKUP=4
 check "ends with 0" $code 0
 check "runs the new version" "$(value VERSION)" 1.1.0
 holds "says so" "the backup bucket is not set up yet"
+
+FROM=1.0.5 update "After sealing, an unhealthy release cannot restart the old reader" BROKEN=1.1.0
+check "ends with an error" "$code" 1
+check "keeps maintenance on" "$away" yes
+check "keeps the new reader" "$(value VERSION)" 1.1.0
+check "keeps matching backup" "$(value LAST_BACKUP)" database/one.dump
+holds "explains why" "rollback --restore-backup"
+bash "$SRC/kelasora" rollback --yes >"$BIN/out" 2>&1
+check "refuses old reader without restore" "$?" 1
+holds "explains incompatibility" "cannot read sealed identities"
+bash "$SRC/kelasora" update 1.1.0 --yes >"$BIN/out" 2>&1
+check "retries health without migration" "$?" 0
+check "opens after recovery" "$([[ -e $DIR/state/maintenance ]] && echo yes || echo no)" no
+check "only one migration" "$(grep -c 'migrate.js' "$CALLS")" 1
+FROM=1.0.5 update "Sealing needs a backup" BACKUP=4
+check "stops before migration" "$code" 1
+check "keeps old release" "$(value VERSION)" 1.0.5
+check "never in maintenance" "$away" no
 
 exit $failed
