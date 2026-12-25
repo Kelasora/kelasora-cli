@@ -10,9 +10,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - run: shellcheck kelasora get.sh
+      - run: shellcheck kelasora get.sh test/update.sh
       - name: help and version answer without root
         run: ./kelasora help >/dev/null && ./kelasora version
+      - name: update stops, and goes back, when something fails
+        run: sudo bash test/update.sh
 
   liveserver:
     needs: lint

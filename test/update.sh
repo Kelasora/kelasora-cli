@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# What `kelasora update` does when something fails, without the private images: docker and the hub are stand-ins that
+# answer as told. Writes to /opt/kelasora, so it runs in a container or on a CI machine:
+#   docker run --rm -v "$PWD:/src:ro" ubuntu:24.04 bash /src/test/update.sh
+set -uo pipefail
+
+SRC=$(cd "$(dirname "$0")/.." && pwd)
+DIR=/opt/kelasora
+[[ $(uname -s) == Linux && $EUID == 0 ]] || { echo "Run it as root on Linux, in a container." >&2; exit 1; }
+[[ ! -e $DIR ]] || { echo "$DIR is there already: this is a real server, or an earlier run." >&2; exit 1; }
+
+BIN=$(mktemp -d)
+CALLS=$BIN/calls
+trap 'rm -rf "$BIN" "$DIR"' EXIT
+
+# BACKUP and MIGRATE: the code they end with. BROKEN: a version whose API never answers.
+cat >"$BIN/docker" <<'FAKE'
+#!/usr/bin/env bash
+running=$(sed -n 's/^VERSION=//p' /opt/kelasora/.env)
+echo "[$running] $*" >>"$CALLS"
+case "$*" in
+  *"server.js backup") [[ ${BACKUP:-0} == 0 ]] && echo database/one.dump; exit "${BACKUP:-0}" ;;
+  *migrate.js) [[ ${MIGRATE:-0} == 0 ]] || echo 'column "x" does not exist' >&2; exit "${MIGRATE:-0}" ;;
+  *"/api/health") [[ $running == "${BROKEN:-}" ]] || echo "{\"version\":\"$running\"}" ;;
+  *"--entrypoint tar"*) cd "$(mktemp -d)" && touch compose.yaml Caddyfile maintenance.html && printf '## 1.1.0\nNew.\n' >CHANGELOG.md && tar -c . ;;
+esac
+FAKE
+printf '#!/bin/sh\nexit 0\n' >"$BIN/sleep"
+chmod +x "$BIN/docker" "$BIN/sleep"
+export PATH=$BIN:$PATH CALLS
+
+failed=0
+check() { if [[ $2 == "$3" ]]; then echo "  ok   $1"; else echo "  FAIL $1: \"$2\", not \"$3\""; failed=1; fi; }
+holds() { grep -qF -- "$2" "$BIN/out" || { echo "  FAIL $1: \"$2\" is not said"; cat "$BIN/out"; failed=1; }; }
+value() { sed -n "s/^$1=//p" $DIR/.env; }
+
+# A server on 1.0.0 (0.9.0 before it) is told to go to 1.1.0.
+update() {
+  echo "$1"; shift
+  rm -rf "$DIR" && mkdir -p "$DIR/state" "$DIR/releases/1.0.0"
+  touch "$DIR/compose.yaml" "$DIR/releases/1.0.0/"{compose.yaml,Caddyfile,maintenance.html}
+  printf 'VERSION=1.0.0\nPREVIOUS_VERSION=0.9.0\nREGISTRY=registry.test/kelasora\n' >"$DIR/.env"
+  : >"$CALLS"
+  env "$@" bash "$SRC/kelasora" update 1.1.0 --yes ${FLAG:+"$FLAG"} >"$BIN/out" 2>&1
+  code=$?
+  away=$([[ -e $DIR/state/maintenance ]] && echo yes || echo no)
+  started=$(grep -c '^\[1.1.0\].* up -d' "$CALLS")
+}
+
+update "Everything works" BACKUP=0
+check "ends with 0" $code 0
+check "runs the new version" "$(value VERSION) $(value PREVIOUS_VERSION) $(value LAST_BACKUP)" "1.1.0 1.0.0 database/one.dump"
+check "is open again" "$away" no
+
+update "The migration fails" MIGRATE=1
+check "ends with an error" $code 1
+check "never starts the new version" "$started" 0
+check "is on the old version, and knows the one before it" "$(value VERSION) $(value PREVIOUS_VERSION)" "1.0.0 0.9.0"
+check "is open again" "$away" no
+check "writes it down" "$(cut -d' ' -f2- $DIR/state/history)" "failed-update 1.0.0 1.1.0 database/one.dump"
+holds "says why" 'column "x" does not exist'
+
+update "The new version does not answer" BROKEN=1.1.0
+check "ends with an error" $code 1
+check "is on the old version" "$(value VERSION)" 1.0.0
+check "is open again" "$away" no
+
+update "The backup fails" BACKUP=1
+check "ends with an error" $code 1
+check "changes nothing" "$(value VERSION) $(grep -c 'migrate.js\| up -d' "$CALLS")" "1.0.0 0"
+check "was never away" "$away" no
+holds "says how to go on without one" "--no-backup"
+
+FLAG=--no-backup update "Without a backup, on purpose" BACKUP=1
+check "ends with 0" $code 0
+check "runs the new version" "$(value VERSION) $(value LAST_BACKUP)" "1.1.0 "
+FLAG=
+
+update "The backup bucket is not set up yet" BACKUP=4
+check "ends with 0" $code 0
+check "runs the new version" "$(value VERSION)" 1.1.0
+holds "says so" "the backup bucket is not set up yet"
+
+exit $failed

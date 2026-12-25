@@ -140,7 +140,7 @@ prepare_server() {
     printf '[Journal]\nSystemMaxUse=500M\n' >/etc/systemd/journald.conf.d/90-kelasora.conf
     systemctl restart systemd-journald >/dev/null 2>&1 || true
   fi
-  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+  if command -v ufw >/dev/null && grep -q "Status: active" < <(ufw status 2>/dev/null); then
     ufw allow 80/tcp >/dev/null && ufw allow 443/tcp >/dev/null && ufw allow 443/udp >/dev/null
   fi
 }
@@ -327,11 +327,13 @@ healthy() {
   return 1
 }
 
+# Asked inside an "if", where bash goes on after a command that failed: so each step says itself that it ends there.
+# A new API on tables that were not brought up to it would answer, look healthy, and break on every page.
 start_version() {
   local v=$1
-  keep VERSION "$v"
-  use_deploy "$v"
-  in_api dist/cli/migrate.js
+  keep VERSION "$v" || return 1
+  use_deploy "$v" || return 1
+  in_api dist/cli/migrate.js || { warn "The tables could not be brought up to version $v (the reason is above)."; return 1; }
   compose up -d --remove-orphans --quiet-pull
 }
 
@@ -702,18 +704,19 @@ cmd_versions() {
 }
 
 cmd_update() {
-  local target="" backup=""
+  local target="" backup="" no_backup="" rc=0
   while (($#)); do
     case $1 in
       --yes) YES=1; shift ;;
+      --no-backup) no_backup=1; shift ;;
       --version) target=${2#v}; shift 2 ;;
       *) target=${1#v}; shift ;;
     esac
   done
   need_root
   need_installed
-  local current
-  current=$(saved VERSION)
+  local current previous
+  current=$(saved VERSION) previous=$(saved PREVIOUS_VERSION)
   refresh_download_key
   [[ -n $target ]] || target=$(newest_version)
   [[ -n $target ]] || fail "The versions on the registry could not be read (kelasora doctor)."
@@ -729,9 +732,18 @@ cmd_update() {
   echo
   confirm "The platform is away for a few minutes." "update"
 
-  say "Backing up first"
-  if backup=$(in_api dist/cli/server.js backup 2>/dev/null); then ok "Backup: $backup"
-  else warn "No backup was taken (the backup bucket is not set up yet)."; fi
+  if [[ -n $no_backup ]]; then
+    warn "No backup is taken (--no-backup)."
+  else
+    say "Backing up first"
+    backup=$(in_api dist/cli/server.js backup) || rc=$?
+    case $rc in
+      0) ok "Backup: $backup" ;;
+      # The installer never came to the backup bucket.
+      4) backup="" && warn "No backup was taken: the backup bucket is not set up yet." ;;
+      *) fail "The backup did not work (the reason is above), so nothing was updated; version $current still runs. To update without one: kelasora update $target --no-backup" ;;
+    esac
+  fi
 
   maintenance_on
   keep PREVIOUS_VERSION "$current"
@@ -739,16 +751,18 @@ cmd_update() {
   if start_version "$target" && healthy "$target"; then
     maintenance_off
     record "update $current $target $backup"
+    if [[ -f /etc/cron.d/kelasora ]]; then install_cli_timer; fi
     ok "Version $target is running."
     rm -f "$DIR/state/latest.json"
     return
   fi
 
-  warn "Version $target did not start; going back to $current."
+  warn "Version $target did not work; going back to $current."
   compose logs --tail 30 >&2 || true
   keep VERSION "$current"
+  keep PREVIOUS_VERSION "$previous"
   use_deploy "$current"
-  compose up -d --remove-orphans
+  compose up -d --remove-orphans || true
   if healthy "$current"; then
     maintenance_off
     record "failed-update $current $target $backup"
@@ -830,7 +844,7 @@ cmd_restart() {
   need_installed
   compose up -d --force-recreate "$@"
   # 'kelasora uninstall' takes the daily check away.
-  [[ -f /etc/cron.d/kelasora ]] || install_cli_timer
+  install_cli_timer
 }
 
 cmd_scale() {
@@ -888,6 +902,15 @@ cmd_admin() {
   need_installed
   [[ $# == 2 ]] || fail 'Usage: kelasora admin 09121234567 "full name"'
   in_api dist/cli/grantAdmin.js "$1" "$2"
+}
+
+cmd_reset_two_factor() {
+  need_root
+  need_installed
+  [[ $# == 1 ]] || fail 'Usage: kelasora reset-two-factor 09121234567'
+  local name
+  name=$(in_api dist/cli/server.js reset-two-factor "$1") || fail "Nothing was changed: nobody signs in with this number."
+  ok "The second factor of $name was taken off; every session of theirs was closed."
 }
 
 cmd_sms() {
@@ -1093,11 +1116,61 @@ install_cli_timer() {
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 17 8 * * * root $COMMAND check --quiet >>/var/log/kelasora.log 2>&1
+*/5 * * * * root flock -n /run/kelasora-watch.lock $COMMAND watch >>/var/log/kelasora.log 2>&1
+23 3 1 * * root flock -n /run/kelasora-drill.lock $COMMAND verify-backup >>/var/log/kelasora.log 2>&1
 CRON
   chmod 644 /etc/cron.d/kelasora
 }
 
 # Prints what is wrong, one line each; texts it to the system admin (in Persian) with --notify.
+cmd_watch() {
+  need_root
+  need_installed
+  local marker="$DIR/.watch-failed" health service now
+  local failed=()
+  health=$(compose exec -T api wget -T 8 -qO- http://127.0.0.1:4000/api/health 2>/dev/null || true)
+  [[ $health == *'"status":"ok"'* ]] || failed+=(api)
+  compose exec -T app wget -T 8 -qO /dev/null http://127.0.0.1:3010/ 2>/dev/null || failed+=(app)
+  local services
+  services=$(compose ps --status running --services 2>/dev/null || true)
+  for service in worker redis caddy; do
+    grep -Fxq "$service" <<<"$services" || failed+=("$service")
+  done
+  if ((${#failed[@]} == 0)); then
+    if [[ -f $marker ]]; then record "services recovered"; rm -f "$marker"; fi
+    return 0
+  fi
+  now=$(date +%s)
+  record "unhealthy: ${failed[*]}"
+  if [[ ! -f $marker ]] || ((now - $(stat -c %Y "$marker") >= 3600)); then
+    if in_api dist/cli/server.js tell-admins "اختلال در سرویس‌های ${failed[*]}" >/dev/null; then touch "$marker"; fi
+  fi
+  return 1
+}
+
+# No host ports, source credentials or platform volumes enter the restore container.
+cmd_verify_backup() (
+  need_root
+  need_installed
+  local image container i
+  image="${MIRROR:-ghcr.io/kelasora/mirror}/library/postgres:17-alpine"
+  container=$(docker run --network none -d --rm -e POSTGRES_HOST_AUTH_METHOD=trust "$image")
+  trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+  for ((i=0;i<60;i++)); do
+    docker exec "$container" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break
+    sleep 1
+  done
+  if ((i<60)) && in_api dist/cli/server.js verified-dump |
+      docker exec -i "$container" pg_restore --no-owner --no-privileges --exit-on-error --single-transaction -U postgres -d postgres &&
+      docker exec "$container" psql -U postgres -v ON_ERROR_STOP=1 -c 'SELECT 1 FROM auth."user" LIMIT 1' >/dev/null; then
+    record "monthly restore verified"
+  else
+    record "monthly restore failed"
+    in_api dist/cli/server.js tell-admins "آزمون بازیابی پشتیبان ناموفق بود" >/dev/null || true
+    return 1
+  fi
+)
+
 cmd_check() {
   local notify="" is_quiet="" arg
   for arg in "$@"; do
@@ -1475,11 +1548,13 @@ kelasora $KELASORA_VERSION: the platform and its live servers, on this server.
 
   install              installs the platform (kelasora install --help)
   setup                the link to finish an installation in the browser, then the recovery code
-  update [VERSION]     backup, the new version, its migrations; goes back by itself if it does not start
+  update [VERSION]     backup, the new version, its migrations; stops without a backup (--no-backup: goes on without
+                       one), and goes back by itself if the tables or the new version fail
   versions             the versions there are, and which one runs
   rollback [VERSION]   back to the version before the last update (--restore-backup: also its data)
   status               what runs, and where
   doctor               the download key, DNS and the daily checks, now
+  verify-backup        test the last database backup in an isolated container
   check                the daily checks (disk, services, backup, certificate, clock); --notify texts the admin
   logs [SERVICE]       the logs of api, worker, app, caddy, postgres or redis
   restart [SERVICE]    starts them again
@@ -1487,6 +1562,7 @@ kelasora $KELASORA_VERSION: the platform and its live servers, on this server.
   backup               a backup now, into the backup bucket
   restore [NAME]       the backups there are; with a name, the database goes back to it
   admin MOBILE NAME    makes someone system admin (when the only one lost their number)
+  reset-two-factor MOBILE   takes the second factor off a sign-in (when an admin lost their phone)
   sms < sms.json       another SMS service, when the one in use stopped working
   config ...           show | domain NEW | panel-path NEW | tls auto|internal|own
   recovery-code        the code that rebuilds this platform elsewhere
@@ -1510,6 +1586,8 @@ main() {
     rollback) cmd_rollback "$@" ;;
     status) cmd_status ;;
     doctor) cmd_doctor ;;
+    watch) cmd_watch ;;
+    verify-backup) cmd_verify_backup ;;
     check) cmd_check "$@" ;;
     logs) cmd_logs "$@" ;;
     restart) cmd_restart "$@" ;;
@@ -1517,6 +1595,7 @@ main() {
     backup) cmd_backup ;;
     restore) cmd_restore "$@" ;;
     admin) cmd_admin "$@" ;;
+    reset-two-factor) cmd_reset_two_factor "$@" ;;
     sms) cmd_sms ;;
     config) cmd_config "$@" ;;
     recovery-code) cmd_recovery_code ;;

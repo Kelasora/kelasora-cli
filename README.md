@@ -109,7 +109,7 @@ install stops until Kelasora approves it; a system moved to a new server keeps r
 |---|---|
 | `kelasora setup` | the link to finish an installation in the browser, then the recovery code |
 | `kelasora status` | what runs, and where |
-| `kelasora update [VERSION]` | shows the release notes, backs up, updates; goes back by itself if the new version does not start |
+| `kelasora update [VERSION]` | shows the release notes, backs up, updates; goes back by itself if the tables or the new version fail (`--no-backup` when the backup bucket is out of reach) |
 | `kelasora versions` | the versions there are, and which one runs |
 | `kelasora rollback [VERSION]` | back to an earlier version (`--restore-backup` also brings its data back) |
 | `kelasora logs [SERVICE]` | logs of `api`, `worker`, `app`, `caddy`, `postgres` or `redis` |
@@ -122,6 +122,7 @@ install stops until Kelasora approves it; a system moved to a new server keeps r
 | `kelasora config panel-path NEW` | moves the panel; links under `/s` stay as they are |
 | `kelasora config tls auto\|internal\|own` | where the certificate comes from |
 | `kelasora admin MOBILE "NAME"` | a new system admin, when the only one lost their number |
+| `kelasora reset-two-factor MOBILE` | takes the second factor off a sign-in, when an admin lost their phone |
 | `kelasora sms < sms.json` | another SMS service, when the one in use stopped working |
 | `kelasora recovery-code` | the code that rebuilds this platform on another server |
 | `kelasora uninstall [--purge]` | stops the platform; `--purge` takes all of it off this server ([more](#taking-it-off-a-server)) |
@@ -134,11 +135,13 @@ All of them run as root (`sudo`). `kelasora help` lists them on the server.
 ```text
 kelasora update
   ├─ download the new version and show what it brings
-  ├─ back up the database                       (after you confirm)
+  ├─ back up the database                       (after you confirm; when it fails, nothing is updated)
   ├─ show a maintenance page
   ├─ migrate the tables, start the new version
-  └─ not healthy? the previous version comes back, with all its data
+  └─ tables not migrated, or not healthy? the previous version comes back, with all its data
 ```
+
+An update that did not work ends with a code other than 0, so a script that runs it knows.
 
 Every version is built so that the one before it still works on its tables: columns and tables are added first and
 dropped only one version later. That is why `kelasora rollback` loses nothing. When the data itself is the problem,
