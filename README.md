@@ -169,14 +169,17 @@ The panel's **About** page shows the running version, and a newer one once the d
 - On platform 1.0.6 or later, `kelasora verify-backup` checks the latest database dump and restores it
   into an isolated, temporary PostgreSQL container. Cron runs this at 03:23 on the first of each month.
   Check the result in the installation history and /var/log/kelasora.log.
-- File snapshots run daily. The backup bucket must be private and separate from the source buckets.
-  The monthly database drill does not restore file objects.
-- `kelasora watch` checks services every five minutes and throttles SMS alerts to one per hour.
+- The files of the buckets are copied to the backup bucket every night, each version once. That bucket must be private
+  and separate from the others. `kelasora restore-files` puts back the files that are missing in their buckets; the
+  monthly drill is of the database only.
+- `kelasora watch` looks at the services every five minutes and texts the system admin when one does not answer, at most
+  once an hour. It keeps quiet during an update or a restore, unless that takes more than half an hour.
   Updating the platform with this CLI refreshes the existing cron file. For an installation already
   running 1.0.6, `kelasora restart` also refreshes it and restarts services.
 
 Every morning at 08:17 `kelasora check` looks at the disk, the services, the age of the last backup, the
-certificate and the clock, and texts the system admin when something needs a hand.
+certificate and the clock, and texts the system admin when something needs a hand. Work the platform gave up after several
+attempts is counted there too (platform 1.0.9 or later); `kelasora retry` tries it again once its cause is gone.
 
 ## Taking it off a server
 

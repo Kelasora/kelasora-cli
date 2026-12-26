@@ -9,7 +9,7 @@
 # update brings the ones that fit it. Everything this command was told is in /opt/kelasora/.env.
 set -euo pipefail
 
-KELASORA_VERSION=1.2.1
+KELASORA_VERSION=1.2.2
 SOURCE=https://raw.githubusercontent.com/Kelasora/kelasora-cli/main
 COMMAND=/usr/local/bin/kelasora
 
@@ -940,6 +940,20 @@ cmd_restore() {
   ok "Restored $key"
 }
 
+cmd_restore_files() {
+  need_root
+  need_installed
+  say "Putting back the files that are missing in their buckets (this can take hours)"
+  in_api dist/cli/server.js restore-files "$@" || fail "Some files are not back; see above."
+  record "restore-files"
+}
+
+cmd_retry() {
+  need_root
+  need_installed
+  ok "$(in_api dist/cli/server.js retry-events) will be tried again within a few minutes"
+}
+
 cmd_admin() {
   need_root
   need_installed
@@ -1165,28 +1179,40 @@ CRON
   chmod 644 /etc/cron.d/kelasora
 }
 
-# Prints what is wrong, one line each; texts it to the system admin (in Persian) with --notify.
-cmd_watch() {
-  need_root
-  need_installed
-  local marker="$DIR/.watch-failed" health service now
-  local failed=()
+# The services that do not answer now.
+unhealthy_services() {
+  local health running service failed=()
   health=$(compose exec -T api wget -T 8 -qO- http://127.0.0.1:4000/api/health 2>/dev/null || true)
   [[ $health == *'"status":"ok"'* ]] || failed+=(api)
   compose exec -T app wget -T 8 -qO /dev/null http://127.0.0.1:3010/ 2>/dev/null || failed+=(app)
-  local services
-  services=$(compose ps --status running --services 2>/dev/null || true)
+  running=$(compose ps --status running --services 2>/dev/null || true)
   for service in worker redis caddy; do
-    grep -Fxq "$service" <<<"$services" || failed+=("$service")
+    grep -Fxq "$service" <<<"$running" || failed+=("$service")
   done
-  if ((${#failed[@]} == 0)); then
-    if [[ -f $marker ]]; then record "services recovered"; rm -f "$marker"; fi
+  echo "${failed[*]}"
+}
+
+# Is something newer than this many minutes?
+is_recent() { [[ -e $1 ]] && (($(date +%s) - $(stat -c %Y "$1") < $2 * 60)); }
+
+# Every five minutes: texts the system admin when a service does not answer, at most once an hour.
+cmd_watch() {
+  need_root
+  need_installed
+  local seen="$DIR/state/unhealthy" told="$DIR/state/unhealthy-told" failed
+  # `update` and `restore` put services away on purpose; one that takes this long is stuck.
+  if is_recent "$DIR/state/maintenance" 30; then return 0; fi
+  failed=$(unhealthy_services)
+  # A restart takes a few seconds and is no failure.
+  if [[ -n $failed ]]; then sleep 45; failed=$(unhealthy_services); fi
+  if [[ -z $failed ]]; then
+    if [[ -f $seen ]]; then record "services recovered"; rm -f "$seen" "$told"; fi
     return 0
   fi
-  now=$(date +%s)
-  record "unhealthy: ${failed[*]}"
-  if [[ ! -f $marker ]] || ((now - $(stat -c %Y "$marker") >= 3600)); then
-    if in_api dist/cli/server.js tell-admins "اختلال در سرویس‌های ${failed[*]}" >/dev/null; then touch "$marker"; fi
+  mkdir -p "$DIR/state"
+  if [[ $(cat "$seen" 2>/dev/null) != "$failed" ]]; then record "unhealthy: $failed"; echo "$failed" >"$seen"; fi
+  if ! is_recent "$told" 60; then
+    if in_api dist/cli/server.js tell-admins "این بخش‌های سامانه پاسخ نمی‌دهند: $failed" >/dev/null; then touch "$told"; fi
   fi
   return 1
 }
@@ -1219,6 +1245,7 @@ cmd_verify_backup() (
   fi
 )
 
+# Prints what is wrong, one line each; texts it to the system admin (in Persian) with --notify.
 cmd_check() {
   local notify="" is_quiet="" arg
   for arg in "$@"; do
@@ -1230,13 +1257,13 @@ cmd_check() {
   problem() { found+=("$1"); told+=("$2"); }
 
   local used
-  used=$(df --output=pcent /var/lib/docker 2>/dev/null | tail -n 1 | tr -dc 0-9)
+  used=$(df --output=pcent /var/lib/docker 2>/dev/null | tail -n 1 | tr -dc 0-9) || used=0
   ((${used:-0} < 85)) || problem "The disk is ${used}% full" "دیسک سرور ${used}٪ پر است"
 
   local service state services=(api worker app caddy redis)
   [[ -z $(saved COMPOSE_PROFILES) ]] || services+=(postgres)
   for service in "${services[@]}"; do
-    state=$(compose ps --format '{{.State}}' "$service" 2>/dev/null | head -n 1)
+    state=$(compose ps --format '{{.State}}' "$service" 2>/dev/null | head -n 1) || state=""
     [[ $state == running ]] || problem "$service is not running" "بخش $service سامانه کار نمی‌کند"
   done
 
@@ -1244,10 +1271,15 @@ cmd_check() {
   age=$(in_api dist/cli/server.js backup-age 2>/dev/null || echo "")
   if [[ $age =~ ^[0-9]+$ ]] && ((age > 13)); then problem "The last backup is $age hours old" "آخرین پشتیبان $age ساعت پیش گرفته شده است"; fi
 
+  # Versions before 1.0.9 do not know this command and say nothing.
+  local undone
+  undone=$(in_api dist/cli/server.js events 2>/dev/null | awk -F'\t' 'NF == 2 { n += $2 } END { print n + 0 }') || undone=0
+  ((undone == 0)) || problem "$undone pieces of work failed every time (kelasora retry)" "$undone کار سامانه پس از چند بار تلاش انجام نشده است"
+
   local domain ends days
   domain=$(saved DOMAIN)
   if [[ -z $(saved TLS) ]]; then
-    ends=$(echo | timeout 10 openssl s_client -connect 127.0.0.1:443 -servername "$domain" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+    ends=$(echo | timeout 10 openssl s_client -connect 127.0.0.1:443 -servername "$domain" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2) || ends=""
     if [[ -n $ends ]]; then
       days=$((($(date -d "$ends" +%s) - $(date +%s)) / 86400))
       ((days > 14)) || problem "The https certificate ends in $days days" "گواهی https تا $days روز دیگر باطل می‌شود"
@@ -1257,7 +1289,8 @@ cmd_check() {
   fi
 
   local remote skew
-  remote=$(curl -fsSI --max-time 10 https://ghcr.io 2>/dev/null | sed -n 's/^[Dd]ate: //p' | tr -d '\r')
+  # It answers 405 and still says what time it is: with -f the whole check stopped here, unsaid.
+  remote=$(curl -sSI --max-time 10 https://ghcr.io 2>/dev/null | sed -n 's/^[Dd]ate: //p' | tr -d '\r') || remote=""
   if [[ -n $remote ]]; then
     skew=$(($(date +%s) - $(date -d "$remote" +%s)))
     ((${skew#-} < 120)) || problem "The clock is ${skew#-} seconds off" "ساعت سرور ${skew#-} ثانیه جابه‌جاست"
@@ -1609,6 +1642,8 @@ kelasora $KELASORA_VERSION: the platform and its live servers, on this server.
   scale api=N ...      how many copies of api, worker and app (the site and panel) run
   backup               a backup now, into the backup bucket
   restore [NAME]       the backups there are; with a name, the database goes back to it
+  restore-files        puts files that are missing in the buckets back from their nightly copies
+  retry                tries again what the platform gave up after several attempts (kelasora check tells of it)
   admin MOBILE NAME    makes someone system admin (when the only one lost their number)
   reset-two-factor MOBILE   takes the second factor off a sign-in (when an admin lost their phone)
   sms < sms.json       another SMS service, when the one in use stopped working
@@ -1642,6 +1677,8 @@ main() {
     scale) cmd_scale "$@" ;;
     backup) cmd_backup ;;
     restore) cmd_restore "$@" ;;
+    restore-files) cmd_restore_files "$@" ;;
+    retry) cmd_retry ;;
     admin) cmd_admin "$@" ;;
     reset-two-factor) cmd_reset_two_factor "$@" ;;
     sms) cmd_sms ;;

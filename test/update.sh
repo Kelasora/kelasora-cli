@@ -25,7 +25,8 @@ echo "[$running] $*" >>"$CALLS"
 case "$*" in
   *"server.js backup") [[ ${BACKUP:-0} == 0 ]] && echo database/one.dump; exit "${BACKUP:-0}" ;;
   *migrate.js) [[ ${MIGRATE:-0} == 0 ]] || echo 'column "x" does not exist' >&2; exit "${MIGRATE:-0}" ;;
-  *"/api/health") [[ $running == "${BROKEN:-}" ]] || echo "{\"version\":\"$running\"}" ;;
+  *"/api/health") [[ $running == "${BROKEN:-}" ]] || echo "{\"status\":\"ok\",\"version\":\"$running\"}" ;;
+  *"--status running --services") printf 'api\napp\nredis\ncaddy\n'; [[ -n ${NO_WORKER:-} ]] || echo worker ;;
   *"--entrypoint tar"*) cd "$(mktemp -d)" && touch compose.yaml Caddyfile maintenance.html && printf '## 1.1.0\nNew.\n' >CHANGELOG.md && tar -c . ;;
 esac
 FAKE
@@ -106,5 +107,34 @@ FROM=1.0.5 update "Sealing needs a backup" BACKUP=4
 check "stops before migration" "$code" 1
 check "keeps old release" "$(value VERSION)" 1.0.5
 check "never in maintenance" "$away" no
+
+echo "The look every five minutes"
+FROM=1.0.8 update "(a healthy platform)"
+watch() { : >"$CALLS"; env "$@" bash "$SRC/kelasora" watch >"$BIN/out" 2>&1; }
+texts() { grep -c 'tell-admins' "$CALLS"; }
+said() { grep -c "$1" $DIR/state/history; }
+watch A=1; check "says nothing when all is well" "$? $(texts)" "0 0"
+watch NO_WORKER=1; check "texts the admin" "$? $(texts) $(said 'unhealthy: worker')" "1 1 1"
+watch NO_WORKER=1; check "once an hour, written down once" "$? $(texts) $(said 'unhealthy: worker')" "1 0 1"
+watch A=1; check "writes down that it is back" "$? $(said 'services recovered')" "0 1"
+touch $DIR/state/maintenance
+watch NO_WORKER=1; check "keeps quiet during an update" "$? $(texts)" "0 0"
+touch -d '1 hour ago' $DIR/state/maintenance
+watch NO_WORKER=1; check "not when it is stuck" "$? $(texts)" "1 1"
+
+echo "The look every morning"
+FROM=1.0.8 update "(a healthy platform)"
+# ghcr.io answers this question with 405, and the clock of this server is an hour behind it.
+cat >"$BIN/curl" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in *https://ghcr.io) ;; *) exit 7 ;; esac
+[[ $1 != -f* ]] || exit 22
+printf 'HTTP/2 405 \r\ndate: %s\r\n' "$(date -uR -d '1 hour')"
+FAKE
+chmod +x "$BIN/curl"
+bash "$SRC/kelasora" check >"$BIN/out" 2>&1
+check "ends with an error" "$?" 1
+holds "goes on without a certificate" "The https certificate could not be read"
+holds "reads the clock" "seconds off"
 
 exit $failed
