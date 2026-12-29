@@ -112,9 +112,10 @@ install stops until Kelasora approves it; a system moved to a new server keeps r
 | `kelasora update [VERSION]` | shows the release notes, backs up, updates; reverts compatible updates on failure (`--no-backup` when the backup bucket is out of reach) |
 | `kelasora versions` | the versions there are, and which one runs |
 | `kelasora rollback [VERSION]` | back to an earlier version (`--restore-backup` also brings its data back) |
-| `kelasora logs [SERVICE]` | logs of `api`, `worker`, `app`, `caddy`, `postgres` or `redis` |
+| `kelasora logs [SERVICE]` | logs of `api`, `worker`, `app`, `mail`, `caddy`, `postgres` or `redis` |
 | `kelasora restart [SERVICE]` | starts them again |
 | `kelasora scale api=3 worker=2 app=1` | how many copies of each part run |
+| `kelasora scale mail=1` | takes email for the addresses made in the panel, at port 25 (`mail=0` stops it) |
 | `kelasora backup` | a backup now, into the backup bucket |
 | `kelasora restore [NAME]` | lists the backups; with a name, restores one |
 | `kelasora doctor` | checks the download key, DNS and everything the daily check looks at |

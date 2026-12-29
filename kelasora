@@ -9,7 +9,7 @@
 # update brings the ones that fit it. Everything this command was told is in /opt/kelasora/.env.
 set -euo pipefail
 
-KELASORA_VERSION=1.2.2
+KELASORA_VERSION=1.3.0
 SOURCE=https://raw.githubusercontent.com/Kelasora/kelasora-cli/main
 COMMAND=/usr/local/bin/kelasora
 
@@ -893,15 +893,24 @@ cmd_restart() {
 cmd_scale() {
   need_root
   need_installed
-  (($#)) || fail "Usage: kelasora scale api=3 worker=2 app=1"
+  (($#)) || fail "Usage: kelasora scale api=3 worker=2 app=1 (mail=1 takes email at port 25, mail=0 stops it)"
   local pair name count
   for pair in "$@"; do
     name=${pair%%=*} count=${pair#*=}
-    [[ $name =~ ^(api|worker|app)$ && $count =~ ^[1-9][0-9]?$ ]] || fail "\"$pair\": use api, worker or app with a number from 1."
+    if [[ $name == mail ]]; then
+      [[ $count =~ ^[01]$ ]] || fail "\"$pair\": use mail=1 to take email, or mail=0 to stop."
+      if [[ $count == 1 ]]; then
+        grep -q '^  mail:' "$DIR/compose.yaml" || fail "The version that runs here has no email yet. Run: sudo kelasora update"
+        [[ $(saved MAIL_REPLICAS) == 1 ]] || ! is_taken t 25 || fail "Another program on this server has port 25 (often postfix or exim). Stop it first."
+        if command -v ufw >/dev/null && grep -q "Status: active" < <(ufw status 2>/dev/null); then ufw allow 25/tcp >/dev/null; fi
+      fi
+    else
+      [[ $name =~ ^(api|worker|app)$ && $count =~ ^[1-9][0-9]?$ ]] || fail "\"$pair\": use api, worker or app with a number from 1."
+    fi
     keep "${name^^}_REPLICAS" "$count"
   done
   compose up -d --remove-orphans
-  ok "Running: api $(saved API_REPLICAS), worker $(saved WORKER_REPLICAS), app $(saved APP_REPLICAS)"
+  ok "Running: api $(saved API_REPLICAS), worker $(saved WORKER_REPLICAS), app $(saved APP_REPLICAS)$([[ $(saved MAIL_REPLICAS) != 1 ]] || echo ", mail 1")"
 }
 
 cmd_backup() {
@@ -1186,7 +1195,9 @@ unhealthy_services() {
   [[ $health == *'"status":"ok"'* ]] || failed+=(api)
   compose exec -T app wget -T 8 -qO /dev/null http://127.0.0.1:3010/ 2>/dev/null || failed+=(app)
   running=$(compose ps --status running --services 2>/dev/null || true)
-  for service in worker redis caddy; do
+  local wanted=(worker redis caddy)
+  [[ $(saved MAIL_REPLICAS) != 1 ]] || wanted+=(mail)
+  for service in "${wanted[@]}"; do
     grep -Fxq "$service" <<<"$running" || failed+=("$service")
   done
   echo "${failed[*]}"
@@ -1637,9 +1648,9 @@ kelasora $KELASORA_VERSION: the platform and its live servers, on this server.
   doctor               the download key, DNS and the daily checks, now
   verify-backup        test the last database backup in an isolated container
   check                the daily checks (disk, services, backup, certificate, clock); --notify texts the admin
-  logs [SERVICE]       the logs of api, worker, app, caddy, postgres or redis
+  logs [SERVICE]       the logs of api, worker, app, mail, caddy, postgres or redis
   restart [SERVICE]    starts them again
-  scale api=N ...      how many copies of api, worker and app (the site and panel) run
+  scale api=N ...      how many copies of api, worker and app (the site and panel) run; mail=1 takes email at port 25
   backup               a backup now, into the backup bucket
   restore [NAME]       the backups there are; with a name, the database goes back to it
   restore-files        puts files that are missing in the buckets back from their nightly copies
